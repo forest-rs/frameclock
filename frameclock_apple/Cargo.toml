@@ -10,6 +10,10 @@ repository.workspace = true
 keywords = ["frame-pacing", "timing", "macos", "ios", "core-animation"]
 categories = ["os::macos-apis", "rendering::engine"]
 
+[package.metadata.docs.rs]
+all-features = true
+targets = ["aarch64-apple-darwin", "aarch64-apple-ios"]
+
 [features]
 default = ["ca-display-link"]
 cv-display-link = ["dep:objc2-core-video", "dispatch2/objc2"]

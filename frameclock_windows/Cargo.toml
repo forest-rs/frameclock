@@ -10,6 +10,9 @@ repository.workspace = true
 keywords = ["frame-pacing", "timing", "windows", "qpc"]
 categories = ["os::windows-apis", "rendering::engine"]
 
+[package.metadata.docs.rs]
+targets = ["x86_64-pc-windows-msvc"]
+
 [lints]
 workspace = true
 

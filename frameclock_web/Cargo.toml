@@ -10,6 +10,9 @@ repository.workspace = true
 keywords = ["frame-pacing", "timing", "wasm", "web"]
 categories = ["wasm", "no-std", "rendering::engine"]
 
+[package.metadata.docs.rs]
+targets = ["wasm32-unknown-unknown"]
+
 [lints]
 workspace = true
 
