@@ -579,6 +579,39 @@ fn a_pacing_only_frame_records_no_present_times() {
 }
 
 #[test]
+fn clock_anchors_translate_instants_and_preserve_tick_units() {
+    let (backend, _serial) = recording();
+    let recorder = Recorder::new(MACH).with_clock_anchor(HostTime(500), HostTime(200));
+    recorder.sync(HostTime(750));
+    recorder.opportunity(&frameclock::FrameOpportunity::pacing_only(
+        HostTime(400),
+        Duration(400_000),
+        OutputId(3),
+    ));
+    assert_eq!(
+        taken(backend),
+        [
+            Seen::Sync(450),
+            Seen::Opportunity(
+                FrameStream::DEFAULT,
+                100,
+                Some(400_000),
+                Some(LabelValue::Unsigned(3))
+            ),
+        ]
+    );
+
+    // Invalid readings must not introduce a spurious sync at zero or MAX.
+    recorder.sync(HostTime(299));
+    assert!(recorder.reading(HostTime(299)).is_none());
+    assert_eq!(recorder.reading(HostTime(300)).unwrap().ticks(), 0);
+    let later = recorder.with_clock_anchor(HostTime(0), HostTime(u64::MAX));
+    assert_eq!(later.reading(HostTime(0)).unwrap().ticks(), u64::MAX);
+    later.sync(HostTime(1));
+    assert!(taken(backend).is_empty());
+}
+
+#[test]
 fn syncs_and_frames_are_in_frameclock_terms() {
     let (backend, _serial) = recording();
     let recorder = Recorder::new(MACH);
