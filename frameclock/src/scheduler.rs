@@ -25,8 +25,9 @@ pub enum DegradationPolicy {
     /// Increases depth by 1 when `miss_threshold` of the last `miss_window`
     /// frames missed, so misses that come every other frame count as surely
     /// as misses in a row. Decreases depth by 1 after `recovery_threshold`
-    /// consecutive hits, and only while each frame planned meanwhile would
-    /// also have had time for its work one depth shallower. Bounded by
+    /// consecutive hits or twice as many consecutive on-time commits
+    /// without a known presentation miss. In either case the work must
+    /// also fit one depth shallower throughout that run. Bounded by
     /// [`SchedulerConfig::min_depth`] and [`SchedulerConfig::max_depth`].
     ///
     /// Only frames planned at the current depth count: frames already in
@@ -39,7 +40,8 @@ pub enum DegradationPolicy {
         /// How many of the most recent frames misses are counted over, at
         /// most 64.
         miss_window: u32,
-        /// Number of consecutive hits before decreasing depth.
+        /// Number of consecutive hits before decreasing depth. Recovery
+        /// from commit timing alone takes twice as many frames.
         recovery_threshold: u32,
     },
     /// Keep pipeline depth fixed at [`SchedulerConfig::initial_depth`].
@@ -538,8 +540,9 @@ fn f64_ticks_to_u64(ticks: f64) -> u64 {
 /// With [`DegradationPolicy::Adaptive`] (set via
 /// [`SchedulerConfig::degradation_policy`]), the scheduler increases depth
 /// when too many recent frames miss their deadlines (trading latency for
-/// safety) and decreases it after sustained hits, once the work would also
-/// fit one depth shallower (reclaiming latency). The EMA-smoothed build cost
+/// safety) and decreases it after sustained hits or a longer run of timely
+/// commits, once the work would also fit one depth shallower. The
+/// EMA-smoothed build cost
 /// feeds into a safety margin (build cost × multiplier) that backends can
 /// query via [`Scheduler::safety_margin_ticks()`]. The
 /// [`FramePlan::frame_start`] field applies that margin directly so hosts can
@@ -582,6 +585,9 @@ pub struct Scheduler {
     wake_lateness_ticks: u64,
     misses: MissWindow,
     consecutive_hits: u32,
+    /// Includes commits without a presentation verdict. Keep these out of
+    /// the strong hit count even when both kinds of feedback arrive.
+    timely_commits: u32,
     /// Consecutive plans whose work would also have had time one depth
     /// shallower.
     shallower_fits: u32,
@@ -623,6 +629,7 @@ impl Scheduler {
             wake_lateness_ticks: 0,
             misses: MissWindow::default(),
             consecutive_hits: 0,
+            timely_commits: 0,
             shallower_fits: 0,
             cadence: None,
             drain: QueueDrain::default(),
@@ -1081,8 +1088,9 @@ impl Scheduler {
     /// `missed_deadline` is the strong signal: the backend believes it can
     /// classify the frame as a real hit or miss. `pacing_overrun` is weaker:
     /// it only says the frame ran past a pacing boundary, so it takes twice
-    /// the misses to raise depth, and a frame that did not overrun is not
-    /// a hit. Feedback with neither says nothing, and breaks a run of hits.
+    /// the misses to raise depth. A host without presentation reports can
+    /// recover on sustained timely commits, taking twice as long. Feedback
+    /// with neither signal breaks both runs.
     ///
     /// A frame shown late that was committed by its deadline is not a miss
     /// here. Depth moves a frame's target and deadline together, so it gives
@@ -1108,12 +1116,14 @@ impl Scheduler {
             ),
             (None, None) => {
                 self.consecutive_hits = 0;
+                self.timely_commits = 0;
                 return;
             }
         };
         self.misses.push(missed, miss_window);
         if missed {
             self.consecutive_hits = 0;
+            self.timely_commits = 0;
             let threshold = if strong {
                 miss_threshold
             } else {
@@ -1122,16 +1132,30 @@ impl Scheduler {
             if self.misses.misses() >= threshold && self.pipeline_depth < self.config.max_depth {
                 self.set_depth(self.pipeline_depth + 1);
             }
-        } else if strong {
-            self.consecutive_hits = self.consecutive_hits.saturating_add(1);
-            if self.consecutive_hits >= recovery_threshold
-                && self.shallower_fits >= recovery_threshold
-                && self.pipeline_depth > self.config.min_depth
-            {
-                self.set_depth(self.pipeline_depth - 1);
-            }
+            return;
+        }
+
+        self.consecutive_hits = if strong {
+            self.consecutive_hits.saturating_add(1)
         } else {
-            self.consecutive_hits = 0;
+            0
+        };
+        // A buffer wait can excuse a late build for degradation, but the
+        // late commit still gives us no evidence for a shorter deadline.
+        let timely = feedback.submitted_at <= feedback.commit_deadline
+            && feedback.missed_deadline != Some(true)
+            && feedback.pacing_overrun != Some(true);
+        self.timely_commits = if timely {
+            self.timely_commits.saturating_add(1)
+        } else {
+            0
+        };
+        let required = recovery_threshold.max(1);
+        let enough_hits = self.consecutive_hits.min(self.shallower_fits) >= required;
+        let enough_commits =
+            self.timely_commits.min(self.shallower_fits) >= required.saturating_mul(2);
+        if (enough_hits || enough_commits) && self.pipeline_depth > self.config.min_depth {
+            self.set_depth(self.pipeline_depth - 1);
         }
     }
 
@@ -1139,6 +1163,7 @@ impl Scheduler {
         self.pipeline_depth = depth;
         self.misses = MissWindow::default();
         self.consecutive_hits = 0;
+        self.timely_commits = 0;
         self.shallower_fits = 0;
     }
 
@@ -3148,6 +3173,86 @@ mod tests {
 
         sched.observe(&overrun);
         assert_eq!(sched.pipeline_depth(), 2);
+    }
+
+    #[test]
+    fn timely_commits_cannot_recover_while_work_needs_the_extra_interval() {
+        let mut config = SchedulerConfig::pacing_only(Timebase::NANOS);
+        config.initial_depth = 2;
+        let mut sched = Scheduler::new(config);
+        let op = FrameOpportunity::pacing_only(HostTime(0), REFRESH_INTERVAL, OutputId(0));
+        // At depth two, 10 ms builds fit. Their 20 ms safety margin
+        // would not fit between the tick and a one-refresh deadline.
+        for index in 0..180 {
+            let plan = sched.plan(op, FrameDemand::ANIMATION, index);
+            let end = plan.frame_start + Duration(10_000_000);
+            let feedback = PresentFeedback::new(&plan, plan.frame_start, end, None);
+            sched.observe(&feedback);
+        }
+        assert_eq!(sched.pipeline_depth(), 2);
+        assert!(sched.timely_commits >= 120);
+    }
+
+    #[test]
+    fn commit_recovery_needs_uninterrupted_evidence_at_the_current_depth() {
+        let mut config = SchedulerConfig::pacing_only(Timebase::NANOS);
+        config.initial_depth = 2;
+        config.degradation_policy = DegradationPolicy::Adaptive {
+            miss_threshold: 3,
+            miss_window: 30,
+            recovery_threshold: 2,
+        };
+        let clear = PresentFeedback::from_hints(
+            &PresentHints::pacing_only(HostTime(2_000)),
+            HostTime(1_000),
+            HostTime(1_500),
+            None,
+        );
+        let hit = PresentFeedback {
+            missed_deadline: Some(false),
+            pacing_overrun: None,
+            ..clear
+        };
+        let stalled = PresentFeedback {
+            submitted_at: HostTime(2_500),
+            buffer_wait: Some(crate::BufferWait {
+                requested: HostTime(1_000),
+                acquired: HostTime(2_000),
+            }),
+            pacing_overrun: Some(true),
+            ..clear
+        };
+        for interruption in [
+            PresentFeedback {
+                pacing_overrun: None,
+                ..clear
+            },
+            PresentFeedback {
+                missed_deadline: Some(true),
+                ..hit
+            },
+            PresentFeedback {
+                buffer_wait: None,
+                ..stalled
+            },
+            stalled,
+        ] {
+            let mut sched = Scheduler::new(config);
+            for feedback in [clear, clear, clear, interruption, clear, hit, clear] {
+                plan_roomy_and_observe(&mut sched, &feedback);
+                assert_eq!(sched.pipeline_depth(), 2);
+            }
+            // An in-flight frame from the old depth cannot finish this run.
+            let stale = PresentFeedback {
+                pipeline_depth: Some(1),
+                ..clear
+            };
+            sched.observe(&stale);
+            assert_eq!(sched.pipeline_depth(), 2);
+            assert_eq!(sched.state().consecutive_hits, 0);
+            plan_roomy_and_observe(&mut sched, &clear);
+            assert_eq!(sched.pipeline_depth(), 1);
+        }
     }
 
     #[test]

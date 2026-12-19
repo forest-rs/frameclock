@@ -1285,6 +1285,65 @@ mod tests {
     }
 
     #[test]
+    fn pacing_only_animation_recovers_after_a_burst() {
+        const REFRESH: Duration = Duration(16_666_667);
+        const MS: Duration = Duration(1_000_000);
+        for at_tick in [false, true] {
+            let mut driver = FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS));
+            let mut now = HostTime(REFRESH.ticks());
+            let mut previous = now;
+            let opportunity = |now| {
+                let mut op = FrameOpportunity::pacing_only(now, REFRESH, OutputId(0));
+                if at_tick {
+                    op.hints = op.hints.starting_at_tick();
+                }
+                op
+            };
+
+            for i in 0..180 {
+                driver.request(FrameDemand::ANIMATION);
+                let result = match driver.begin_frame(opportunity(now)).result {
+                    FrameBeginResult::Wait(FrameWait::Until(start)) => {
+                        driver.begin_pending_frame(start)
+                    }
+                    FrameBeginResult::Wait(FrameWait::NextTick) => {
+                        now = now + REFRESH;
+                        driver.begin_frame(opportunity(now)).result
+                    }
+                    result => result,
+                };
+                let FrameBeginResult::Ready(frame) = result else {
+                    panic!("expected animation frame, got {result:?}");
+                };
+                let plan = frame.plan();
+                let start = frame.build_start();
+                if i == 6 {
+                    assert_eq!(plan.pipeline_depth, 2);
+                }
+                if i >= 170 {
+                    assert_eq!(start.saturating_duration_since(previous), REFRESH);
+                    assert_eq!(plan.commit_deadline, now + REFRESH);
+                    assert_eq!(plan.pipeline_depth, 1);
+                }
+                previous = start;
+                let end = if i < 6 {
+                    plan.commit_deadline + MS
+                } else {
+                    start + MS
+                };
+                let summary = driver
+                    .submit_frame(frame, FrameSubmission::new(end, None))
+                    .summary
+                    .unwrap();
+                assert_eq!(summary.pacing_overrun, Some(i < 6));
+                assert_eq!(summary.missed_deadline, None);
+                assert_eq!(driver.scheduler().state().consecutive_hits, 0);
+                now = HostTime(end.ticks().div_ceil(REFRESH.ticks()) * REFRESH.ticks());
+            }
+        }
+    }
+
+    #[test]
     fn pacing_only_opportunity_fills_common_host_defaults() {
         let opportunity =
             FrameOpportunity::pacing_only(HostTime(12), REFRESH_INTERVAL, OutputId(9));

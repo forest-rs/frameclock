@@ -261,6 +261,14 @@ its slot. A duplicate or already retired report returns `None`. Check
 `awaiting_reports()` for outstanding reports separately from `needs_tick()`.
 A host can stop ticking while asynchronous reports are still in flight.
 
+An adaptive scheduler can recover from a burst of overruns even on a host
+that only reports commits. At the default settings, six overruns in 30 frames
+can add one interval of lookahead to animation plans. To remove it, the
+scheduler needs 60 consecutive strong hits or 120 consecutive timely commits
+without a known presentation miss. In either case, the work and safety margin
+must fit at the shallower depth throughout the run. A timely commit alone
+leaves `missed_deadline` unknown and never counts toward `consecutive_hits`.
+
 Whichever row fits, a frame that waits for a buffer to render into, in
 `nextDrawable`, `dequeueBuffer`, or `vkAcquireNextImageKHR`, should say so:
 `FrameSubmission::with_buffer_wait(requested, acquired)`, with the times before
