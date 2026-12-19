@@ -60,9 +60,9 @@
 //! [`FrameDriver::report_frame`] with each frame's [`FrameReport`] as it
 //! arrives; the summary comes back from that call.
 //!
-//! A minimal host loop has this shape:
+//! A minimal host loop can use a synthetic opportunity for testing.
 //!
-//! ```rust,ignore
+//! ```rust
 //! use frameclock::time::Timebase;
 //! use frameclock::{
 //!     Duration, FrameBeginResult, FrameDemand, FrameDriver, FrameOpportunity,

@@ -106,7 +106,12 @@ between displays or the platform reports a changed display mode.
 Use `FramePlan::frame_start` to arm an event-loop wake or request redraw when
 the start time is already due. Use `FramePlan::sample_time` for animation and
 simulation sampling. Use `FramePlan::target_present` only when code
-specifically needs the predicted display time.
+specifically needs the predicted display time. For a timed presentation API
+that accepts an earliest display time, pass `FramePlan::requested_present()`.
+That leaves the learned latency out of the request so the scheduler can
+observe a shorter delay when a queue clears. A selected native timeline
+keeps its own target and deadline. Bind its resource when the callback
+returns a ready frame, including after a wait for a later tick.
 
 `FrameDemand::NONE` means there is no app-visible frame work to schedule.
 Ordinary render loops should stay idle instead of calling `Scheduler::plan`
@@ -248,6 +253,14 @@ makes it choose a slower, steady cadence instead of alternating intervals. The
 driver holds up to `REPORTED_FRAME_CAPACITY` frames, resolves each from its own
 report in any order, and returns its summary from that call.
 
+Inspect `FrameSubmitResult::summary` even when `awaiting_actual_present` is
+true. A full report queue or a second deferred submission can return an older
+frame's commit-only summary. Use the returned `frame_index` to retire that
+frame. If the host loses a report, send `PresentOutcome::Unknown` to free
+its slot. A duplicate or already retired report returns `None`. Check
+`awaiting_reports()` for outstanding reports separately from `needs_tick()`.
+A host can stop ticking while asynchronous reports are still in flight.
+
 Whichever row fits, a frame that waits for a buffer to render into, in
 `nextDrawable`, `dequeueBuffer`, or `vkAcquireNextImageKHR`, should say so:
 `FrameSubmission::with_buffer_wait(requested, acquired)`, with the times before
@@ -323,6 +336,18 @@ actual present feedback, predicted present timing, submission timing, or
 pacing-only timing.
 
 ## Migration Notes
+
+Applications following earlier Git revisions need these updates.
+
+- Start from a `SchedulerConfig` preset to pick up `cadence_hold` and
+  `queue_drain_after`. Custom `DegradationPolicy::Adaptive` values need
+  `miss_window` (30 by default). Read `SchedulerState::recent_misses` in
+  place of `consecutive_misses` and use `queue_drains` for planned holds.
+- Prefer `PresentFeedback::new` for the executed plan's `pipeline_depth`
+  and `starts_at_tick`. Set `buffer_wait` to `None` on submissions,
+  feedback and submit events when acquisition was not measured.
+- Propagate `held_back` and `synchronous` from plans into diagnostics.
+  Summaries now include both fields and the optional buffer wait.
 
 `frameclock` owns the timing pieces that previously lived under
 `subduction_core::{clock, scheduler, time, timing}`. `subduction_core` keeps

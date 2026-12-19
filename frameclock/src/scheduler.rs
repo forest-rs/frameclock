@@ -555,9 +555,17 @@ fn f64_ticks_to_u64(ticks: f64) -> u64 {
 ///
 /// # Usage
 ///
-/// ```rust,ignore
-/// let plan = scheduler.plan(opportunity, demand, frame_index);
-/// // ... build and submit frame ...
+/// ```
+/// use frameclock::{Duration, FrameDemand, FrameOpportunity, HostTime, OutputId, SchedulerConfig};
+/// use frameclock::{scheduler::Scheduler, time::Timebase, timing::PresentFeedback};
+///
+/// let mut scheduler = Scheduler::new(SchedulerConfig::pacing_only(Timebase::NANOS));
+/// let start = HostTime(1_000_000);
+/// let opportunity = FrameOpportunity::pacing_only(start, Duration(16_666_667), OutputId(0));
+/// let plan = scheduler.plan(opportunity, FrameDemand::INPUT, 0);
+/// let feedback = PresentFeedback::new(&plan, start, HostTime(2_000_000), None);
+/// assert_eq!(feedback.missed_deadline, None);
+/// assert_eq!(feedback.pacing_overrun, Some(false));
 /// scheduler.observe(&feedback);
 /// ```
 #[derive(Debug)]

@@ -344,9 +344,11 @@ pub struct FrameSubmitResult {
     /// received actual-present feedback, this is the older frame's summary
     /// resolved with commit-only evidence.
     ///
-    /// This is `None` when [`FrameSubmission::deferred`] was used and no older
-    /// deferred feedback was pending; in that case the summary is returned later
-    /// through [`FrameBegin::resolved_feedback`].
+    /// A [`FrameSubmission::reported`] submission can also evict the oldest
+    /// outstanding report. In both cases use the summary's own frame index.
+    /// If nothing was evicted, deferred and reported submissions return
+    /// `None`. Their summaries arrive via [`FrameBegin::resolved_feedback`]
+    /// and [`FrameDriver::report_frame`] respectively.
     pub summary: Option<FrameTimingSummary>,
     /// Whether the driver is waiting for a later actual-present timestamp for
     /// this submitted frame.
@@ -477,7 +479,10 @@ enum DriverBeginResult {
 /// start, a later on-time wake releases the same [`FramePlan`], [`FrameTick`],
 /// and [`PresentHints`]. The returned [`ActiveFrame`] records the later wake
 /// time as [`ActiveFrame::build_start`], so diagnostics and budget
-/// calculations can still see wake latency.
+/// calculations can still see wake latency. A callback with a hard deadline
+/// supplies its own limit. A [`selected timeline`](PresentHints::selected_timeline)
+/// also replaces the tick, output and presentation target when the releasing
+/// callback supplies the resource.
 ///
 /// If the host does not release a queued plan until after
 /// [`FramePlan::commit_deadline`], the driver drops the plan and returns
@@ -815,6 +820,11 @@ impl FrameDriver {
     /// and returned in [`FrameSubmitResult::summary`]. This avoids debug-only
     /// assertions and release-mode feedback loss on platforms that occasionally
     /// omit actual-present timestamps.
+    ///
+    /// For [`PresentationObservation::Reported`], retain the frame index and
+    /// call [`Self::report_frame`] when the platform responds. If all
+    /// [`REPORTED_FRAME_CAPACITY`] slots were occupied, this call returns
+    /// the oldest outstanding frame's commit-only summary.
     #[must_use]
     pub fn submit_frame(
         &mut self,
@@ -857,6 +867,35 @@ impl FrameDriver {
     /// [`PresentOutcome::NotPresented`] feeds build cost but no deadline
     /// signal, and its summary carries
     /// [`FrameDropReason::NotPresented`].
+    ///
+    /// ```
+    /// use frameclock::{Duration, FrameBeginResult, FrameDemand, FrameDriver, FrameOpportunity,
+    ///     FrameReport, FrameSubmission, HostTime, OutputId, PresentOutcome, SchedulerConfig,
+    ///     time::Timebase};
+    ///
+    /// let mut driver = FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS));
+    /// driver.request(FrameDemand::INPUT);
+    /// let tick = FrameOpportunity::pacing_only(HostTime(0), Duration(16_666_667), OutputId(0));
+    /// let FrameBeginResult::Ready(frame) = driver.begin_frame(tick).result else {
+    ///     panic!("input should be ready");
+    /// };
+    /// let id = frame.plan().frame_index;
+    /// let submission = FrameSubmission::reported(HostTime(3_000_000))
+    ///     .with_buffer_wait(HostTime(500_000), HostTime(1_500_000));
+    /// let submitted = driver.submit_frame(frame, submission);
+    /// assert!(submitted.awaiting_actual_present);
+    /// assert!(submitted.summary.is_none());
+    /// assert_eq!(driver.awaiting_reports(), 1);
+    ///
+    /// // The platform lost the report. Resolve the slot without claiming a drop.
+    /// let report = FrameReport { work: None, outcome: PresentOutcome::Unknown };
+    /// let summary = driver.report_frame(id, report).unwrap();
+    /// assert_eq!(summary.buffer_wait.unwrap().duration(), Duration(1_000_000));
+    /// assert_eq!(summary.actual_present, None);
+    /// assert_eq!(summary.drop_reason, None);
+    /// assert_eq!(driver.awaiting_reports(), 0);
+    /// assert!(driver.report_frame(id, report).is_none());
+    /// ```
     pub fn report_frame(
         &mut self,
         frame_index: u64,

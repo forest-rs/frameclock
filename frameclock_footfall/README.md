@@ -50,12 +50,17 @@ known at begin, but recording them then would only duplicate it.
 | `commit_deadline` | `FramePointKind::Deadline` |
 | `target_present` | `FramePointKind::Target` |
 | `sample_time` | `FramePointKind::Sampled` |
+| `buffer_wait` | observed `BufferRequested` and `BufferAcquired` points |
 | `submitted_at` | `FramePointKind::Submitted`, observed, with a `work_ns` arg when reported |
 | `expected_present` | `FramePointKind::Expected` |
 | `actual_present` | `FramePointKind::Presented`, observed for `ActualPresent` and estimated otherwise |
 | `drop_reason` | `FramePointKind::Dropped`, with the matching `DropReason` |
 | `frame_interval`, `pipeline_depth`, `present_latency`, `held_back`, `synchronous` | a `FramePlan`: its interval, depth, latency allowance, a `HoldReason::DrainQueue` hold, and a synchronous kind, with `safety_margin_ns` as an arg |
 | `work` | also the `frameclock_submission_work` histogram, in nanoseconds |
+
+For captures made with earlier Git revisions, scheduler fields were arguments
+on individual points. Read the typed plan with `FramePacing::plan()` for new
+captures and handle `None` for older ones.
 
 The plan carries the frame's number, rather than living in gauges set when the
 summary arrives, which may be frames later, so it describes the frame it was
