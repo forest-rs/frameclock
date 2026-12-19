@@ -111,8 +111,8 @@ pub struct SchedulerConfig {
     /// [`PresentFeedback::actual_present`], for frames committed by their
     /// deadlines. The lowest latency seen is the lowest median of three
     /// frames in a row, so one fast frame does not lower it. Input frames
-    /// are not held back: one is answering input, and the frame after it
-    /// is held instead. If holding a frame back does not
+    /// are not held back. The drain waits for a non-input frame and is
+    /// cancelled if latency recovers first. If holding a frame back does not
     /// bring the latency down, the pipeline has changed, such as a window
     /// moved to another display, and the latency it has now becomes the
     /// lowest, so a change costs at most three held frames: one does not
@@ -416,8 +416,9 @@ impl QueueDrain {
         sorted.sort_unstable();
         let floor = self.floor.map_or(sorted[1], |floor| floor.min(sorted[1]));
         self.floor = Some(floor);
-        if latency < floor.saturating_add(self.interval / 2) {
-            // Nothing queued, or less than a refresh: the floor holds.
+        if latency.saturating_sub(floor) <= self.interval / 2 {
+            // The queue can clear while a drain is waiting behind input.
+            self.pending = false;
             self.late = 0;
             self.tried = 0;
             return;
@@ -1091,7 +1092,12 @@ impl Scheduler {
         let built_late = feedback.built_late();
         let (missed, strong) = match (feedback.missed_deadline, feedback.pacing_overrun) {
             (Some(missed), _) => (missed && built_late, true),
-            (None, Some(overran)) => (overran, false),
+            // Preserve the host's overrun signal unless a buffer wait
+            // accounts for the late submission.
+            (None, Some(overran)) => (
+                overran && (built_late || feedback.waited_while_building().is_zero()),
+                false,
+            ),
             (None, None) => {
                 self.consecutive_hits = 0;
                 return;
@@ -2144,14 +2150,14 @@ mod tests {
     }
 
     #[test]
-    fn less_than_half_a_refresh_late_does_not_drain() {
+    fn up_to_half_a_refresh_late_does_not_drain() {
         let mut sched = drain_scheduler();
         drain_plan(&mut sched);
         for _ in 0..3 {
             shown(&mut sched, 0, 0);
         }
         for _ in 0..100 {
-            shown(&mut sched, 0, REFRESH_INTERVAL.ticks() / 3);
+            shown(&mut sched, 0, REFRESH_INTERVAL.ticks() / 2);
         }
         drain_plan(&mut sched);
         assert_eq!(sched.state().queue_drains, 0);
@@ -2244,6 +2250,27 @@ mod tests {
         let held = drain_plan(&mut sched);
         assert_eq!(held.held_back, REFRESH_INTERVAL);
         assert_eq!(sched.state().queue_drains, 1);
+    }
+
+    #[test]
+    fn recovered_latency_cancels_a_drain_waiting_behind_input() {
+        let mut sched = drain_scheduler();
+        drain_plan(&mut sched);
+        for _ in 0..3 {
+            shown(&mut sched, 0, 0);
+        }
+        for _ in 0..30 {
+            shown(&mut sched, 1, 0);
+        }
+        let input = sched.plan(
+            make_opportunity(PresentationTiming::Predictive, 1_000, Some(2_000), 1_800),
+            FrameDemand::INPUT,
+            0,
+        );
+        assert_eq!(input.held_back, Duration::ZERO);
+        shown(&mut sched, 0, 0);
+        assert_eq!(drain_plan(&mut sched).held_back, Duration::ZERO);
+        assert_eq!(sched.state().queue_drains, 0);
     }
 
     #[test]
@@ -2589,6 +2616,31 @@ mod tests {
         };
         for _ in 0..3 {
             sched.observe(&slow);
+        }
+        assert_eq!(sched.pipeline_depth(), 2);
+    }
+
+    #[test]
+    fn buffer_waits_do_not_deepen_the_pipeline_without_present_times() {
+        let mut sched = Scheduler::new(SchedulerConfig::pacing_only(Timebase::NANOS));
+        let mut feedback = PresentFeedback::from_hints(
+            &PresentHints::pacing_only(HostTime(1800)),
+            HostTime(1000),
+            HostTime(1900),
+            None,
+        );
+        feedback.buffer_wait = Some(crate::timing::BufferWait {
+            requested: HostTime(1200),
+            acquired: HostTime(1500),
+        });
+        assert_eq!(feedback.pacing_overrun, Some(true));
+        for _ in 0..6 {
+            sched.observe(&feedback);
+        }
+        assert_eq!(sched.pipeline_depth(), 1);
+        feedback.submitted_at = HostTime(2200);
+        for _ in 0..6 {
+            sched.observe(&feedback);
         }
         assert_eq!(sched.pipeline_depth(), 2);
     }
