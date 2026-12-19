@@ -16,24 +16,40 @@ Display-frame scheduling and media timeline mapping for Rust applications.
 The core clocks work without `std`. Platform adapters provide timing facts;
 applications own their event loops, rendering, and presentation surfaces.
 
-Run the deterministic example with `cargo run -p frameclock_simulated`, or the
-winit event-loop example with `cargo run -p winit_paced_redraw`.
+Start with the [host loop](frameclock/README.md#a-host-loop). For a timed
+present, sample the animation at `frame.sample_time()` and ask the backend
+for `frame.plan().requested_present()`. Only a presentation report tells you
+when the frame was shown.
+
+## Try it
+
+- `cargo run -p frameclock_simulated` simulates 90 frames with four deliberate
+  misses. It needs no display.
+- `cargo run -p winit_paced_redraw` demonstrates demand, timers and resize
+  handling with synthetic rendering.
+- `cargo run -p platform_timing_probe` checks a synthetic Android timeline
+  and Vulkan report. [Android](frameclock_android/) and
+  [Vulkan](frameclock_vulkan/) are experimental and unpublished.
+
+On macOS with MoltenVK installed at `/opt/homebrew/lib/libMoltenVK.dylib`,
+run `./ci/check.sh live` and keep the window visible. The probe separates
+surface startup from 120 measured submissions and writes a log and a Footfall
+capture under `target/pacing.*/`. Inspect the capture with
+`footfall analyze pacing <file.ffcap>`. The opportunities are host timer
+wakes. The `VK_GOOGLE_display_timing` events carry the original request and
+report in nanoseconds. Match them to frame plans by `frame_index`. The probe
+fails if a measured report precedes its request by more than half a refresh
+plus 1 µs. Even a passing run can have stutters or miss the learned target.
+
+## Verification
 
 The minimum supported Rust version is **1.88**. CI checks feature combinations,
 native platforms, WebAssembly, `no_std`, documentation, spelling, and formatting.
-On macOS, run:
-
-```sh
-cargo fmt --all --check
-taplo fmt --check --diff
-typos
-bash .github/copyright.sh
-cargo clippy --workspace --exclude frameclock_wayland --exclude frameclock_windows --exclude frameclock_x11 --all-targets --all-features -- -D warnings
-cargo test --workspace --exclude frameclock_wayland --exclude frameclock_windows --exclude frameclock_x11 --all-features
-cargo doc --workspace --exclude frameclock_wayland --exclude frameclock_windows --exclude frameclock_x11 --all-features --no-deps
-```
-
-On Linux, exclude `frameclock_apple` and `frameclock_windows`; on Windows, exclude
-`frameclock_apple`, `frameclock_wayland`, and `frameclock_x11`.
+Run `./ci/check.sh host` with stable Rust, Rust 1.88, Taplo, typos and
+ripgrep installed. The script selects the adapters for the host OS.
+On macOS, `./ci/check.sh cross package` also checks cross-target builds and
+verifies the release archives. Install the Rust targets listed in
+[`ci/check.sh`](ci/check.sh) first. Each package batch includes `frameclock`
+so Cargo can verify the internal dependency before the first publication.
 
 Licensed under Apache-2.0 OR MIT.
