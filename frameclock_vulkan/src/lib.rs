@@ -38,6 +38,11 @@
 //! absolute targets are converted by [`ClockCorrelation::to_source`].
 //! The separate `platform_timing_probe` example constructs real ash GOOGLE
 //! timing structures and routes a synthetic report back through a frame driver.
+//!
+//! # Migration
+//!
+//! Hosts can now use [`PresentTracker::abandon`] for a single lost report.
+//! Existing swapchain teardown and report handling are unchanged.
 
 #![no_std]
 
@@ -350,8 +355,9 @@ impl PresentTracker {
     /// Registers a successfully queued present and its frameclock frame.
     ///
     /// A present the engine replaced without showing, as a mailbox swapchain
-    /// can, is never reported. Resolve such frames as
-    /// [`PresentOutcome::Unknown`] before the tracker fills.
+    /// can, may never be reported. Use [`Self::abandon`] when the host stops
+    /// waiting for a specific report. A later report for another frame alone
+    /// does not establish that this one was replaced.
     ///
     /// # Errors
     /// Returns [`CorrelationError::Duplicate`] or [`CorrelationError::Full`].
@@ -370,6 +376,18 @@ impl PresentTracker {
     #[must_use]
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Retires one present without claiming it was shown or dropped.
+    ///
+    /// Pass the result to [`frameclock::FrameDriver::report_frame`] just like
+    /// a resolved timestamp. Keep present IDs unique within the swapchain
+    /// generation so a late report cannot resolve another frame.
+    ///
+    /// # Errors
+    /// Returns [`CorrelationError::UnknownPresent`] if the key is not pending.
+    pub fn abandon(&mut self, key: PresentKey) -> Result<ResolvedFrame, CorrelationError> {
+        self.finish(key, None, Duration::ZERO)
     }
 
     /// Adapts `VkPastPresentationTimingEXT` stage results.

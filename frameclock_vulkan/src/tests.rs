@@ -282,6 +282,34 @@ fn capacity_duplicates_and_swapchain_recreation_never_alias_frames() {
 }
 
 #[test]
+fn abandoning_one_missing_report_frees_only_its_slot() {
+    let mut tracker = PresentTracker::new(2);
+    tracker.register(key(1), 11).unwrap();
+    tracker.register(key(2), 12).unwrap();
+    assert_eq!(tracker.register(key(3), 13), Err(CorrelationError::Full));
+
+    let lost = tracker.abandon(key(1)).unwrap();
+    assert_eq!(lost.frame_index, 11);
+    assert_eq!(lost.report.outcome, PresentOutcome::Unknown);
+    assert_eq!(lost.clock_error, None);
+    tracker.register(key(3), 13).unwrap();
+    assert_eq!(
+        tracker.resolve_ext(
+            key(1),
+            domain(),
+            &[],
+            true,
+            None,
+            HostTime(1500),
+            Duration(10)
+        ),
+        Err(CorrelationError::UnknownPresent)
+    );
+    assert_eq!(tracker.abandon(key(2)).unwrap().frame_index, 12);
+    assert_eq!(tracker.pending_count(), 1);
+}
+
+#[test]
 fn google_zero_identifier_is_valid_but_unavailable_timestamp_is_not_a_drop() {
     let mut tracker = PresentTracker::new(1);
     let google = PresentKey {
