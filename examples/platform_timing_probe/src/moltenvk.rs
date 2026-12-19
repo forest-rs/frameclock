@@ -12,11 +12,16 @@ use std::ffi::CStr;
 use std::time::{Duration as StdDuration, Instant};
 
 use ash::{Entry, vk};
+use footfall_analysis::{DurationStats, FramePacing, OwnedSnapshot, Trace};
+use footfall_core::{Args, ContextHandle, EventDesc, FramePointKind, InstrumentationLevel};
+use footfall_runtime::Runtime;
+use footfall_session::capture::CaptureWriter;
 use frameclock::time::Timebase;
 use frameclock::{
     DisplayTiming, Duration, FrameBeginResult, FrameDemand, FrameDriver, FrameOpportunity,
     FrameSubmission, FrameTick, HostTime, OutputId, PresentHints, PresentOutcome, SchedulerConfig,
 };
+use frameclock_footfall::Recorder;
 use frameclock_vulkan::{
     Clock, ClockCorrelation, PresentId, PresentKey, PresentTracker, SwapchainId, TimeDomain,
 };
@@ -30,6 +35,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 
+static GOOGLE_REPORT: EventDesc = EventDesc::new("VK_GOOGLE_display_timing");
 const FRAMES: u32 = 120;
 // MoltenVK documents that its last one or two drawable callbacks can stall.
 // A few extra presents release the tracked frames; their reports are ignored.
@@ -99,6 +105,13 @@ fn correlation(tb: Timebase) -> ClockCorrelation {
     .expect("bounded media clock correlation")
 }
 
+// Once measurement starts, even a very early report must remain in the
+// sample. Deciding from visibility and submission count avoids selecting
+// frames by how well they met the timing request.
+fn warming_up(measured: u32, visible: bool, primed: u32, images: usize) -> bool {
+    measured == 0 && (!visible || (primed as usize) < images)
+}
+
 struct Renderer {
     // Entry keeps the dynamic library loaded until every Vulkan object is gone.
     _entry: Entry,
@@ -121,10 +134,16 @@ struct Renderer {
     _layer: Retained<CAMetalLayer>,
     driver: FrameDriver,
     tracker: PresentTracker,
+    recorder: Recorder,
+    runtime: &'static Runtime,
+    violations: Vec<(u32, u64, u64)>,
     tb: Timebase,
     early: u32,
     max_early_ns: u64,
     refresh: Duration,
+    visible: bool,
+    warmup: u32,
+    warmup_early: u32,
     submitted: u32,
     resolved: u32,
     waits: u32,
@@ -413,10 +432,21 @@ impl Renderer {
                 _layer: layer,
                 driver: FrameDriver::new(SchedulerConfig::predictive(tb)),
                 tracker: PresentTracker::new(FRAMES as usize),
+                recorder: Recorder::new(tb),
+                runtime: Runtime::builder()
+                    .process_name("frameclock-moltenvk")
+                    .level(InstrumentationLevel::Trace)
+                    .event_capacity(8192)
+                    .install_global()
+                    .expect("the probe owns the Footfall runtime"),
+                violations: Vec::new(),
                 tb,
                 early: 0,
                 max_early_ns: 0,
                 refresh,
+                visible: false,
+                warmup: 0,
+                warmup_early: 0,
                 submitted: 0,
                 resolved: 0,
                 waits: 0,
@@ -431,9 +461,6 @@ impl Renderer {
         let clock = correlation(self.tb);
         // SAFETY: The device and swapchain are live. ash owns the output vector.
         for report in unsafe { self.timing.get_past_presentation_timing(self.swapchain)? } {
-            if report.present_id > FRAMES {
-                continue;
-            }
             let expected_request = report
                 .present_id
                 .checked_sub(1)
@@ -442,23 +469,31 @@ impl Renderer {
             if report.desired_present_time != *expected_request {
                 return Err("feedback changed the submitted target or present identity".into());
             }
-            // Core Animation shows a timed present at the refresh nearest the
-            // request, so one between refreshes can come up to half a refresh
-            // early. Allow that, and 1 us for Metal's floating-point seconds;
-            // count how often it happens.
+            // Test the nearest-refresh hypothesis with 1 µs for rounding.
+            // Keep collecting after violations to preserve their context.
             let early = report
                 .desired_present_time
                 .saturating_sub(report.actual_present_time);
+            let refresh_ns = self.tb.ticks_to_nanos(self.refresh.ticks());
+            if report.present_id <= self.warmup {
+                footfall_core::message_with(
+                    &GOOGLE_REPORT,
+                    ContextHandle::ROOT,
+                    "surface startup",
+                    &Args::none()
+                        .with("present_id", report.present_id)
+                        .with("requested_ns", report.desired_present_time)
+                        .with("actual_ns", report.actual_present_time),
+                );
+                self.warmup_early += u32::from(early > refresh_ns / 2 + 1_000);
+                continue;
+            }
+            if report.present_id > self.warmup + FRAMES {
+                continue;
+            }
             if early > 1_000 {
                 self.early += 1;
                 self.max_early_ns = self.max_early_ns.max(early);
-            }
-            if early > self.tb.ticks_to_nanos(self.refresh.ticks()) / 2 + 1_000 {
-                return Err(format!(
-                    "native present preceded requested time by more than half a refresh: actual {}, desired {}",
-                    report.actual_present_time, report.desired_present_time
-                )
-                .into());
             }
             let key = PresentKey {
                 swapchain: DOMAIN.swapchain,
@@ -486,6 +521,23 @@ impl Renderer {
                 .actual_present
                 .ok_or("missing mapped actual present")?;
             let expected = summary.expected_present.ok_or("missing planned target")?;
+            self.recorder.record(&summary);
+            // The raw request and the learned target have different meanings.
+            // Retain the native pair in its original clock for offline checks.
+            footfall_core::message_with(
+                &GOOGLE_REPORT,
+                ContextHandle::ROOT,
+                "present timing",
+                &Args::none()
+                    .with("frame_index", summary.frame_index)
+                    .with("present_id", report.present_id)
+                    .with("requested_ns", report.desired_present_time)
+                    .with("actual_ns", report.actual_present_time),
+            );
+            if early > refresh_ns / 2 + 1_000 {
+                self.violations
+                    .push((report.present_id, summary.frame_index, early));
+            }
             let magnitude = i128::from(
                 self.tb
                     .ticks_to_nanos(actual.ticks().abs_diff(expected.ticks())),
@@ -514,12 +566,14 @@ impl Renderer {
     fn frame(&mut self) -> Result<bool> {
         self.poll_reports()?;
         if self.resolved == FRAMES {
-            self.finish();
+            self.finish()?;
             return Ok(true);
         }
         if self.started.elapsed() > StdDuration::from_secs(12) {
             return Err(format!(
-                "timed out: submitted {}, resolved {}, pending {}",
+                "timed out: visible {}, startup {}, submitted {}, resolved {}, pending {}",
+                self.visible,
+                self.warmup,
                 self.submitted,
                 self.resolved,
                 self.tracker.pending_count()
@@ -550,22 +604,36 @@ impl Renderer {
                     .starting_at_tick(),
                 DisplayTiming::fixed(self.refresh),
             );
-            let active = if self.submitted < FRAMES {
+            // Prime a swapchain's worth of drawables while the window opens.
+            // The same limit applies to startup reports, counted separately.
+            let warming = warming_up(self.submitted, self.visible, self.warmup, self.images.len());
+            let active = if !warming && self.submitted < FRAMES {
+                self.recorder.sync(now());
+                self.recorder.opportunity(&opportunity);
                 self.driver.request(FrameDemand::ANIMATION);
                 match self.driver.begin_frame(opportunity).result {
-                    FrameBeginResult::Ready(frame) => Some(frame),
-                    FrameBeginResult::Wait(_) | FrameBeginResult::Expired(_) => return Ok(false),
+                    FrameBeginResult::Ready(frame) => {
+                        self.recorder.begin_frame(&frame);
+                        Some(frame)
+                    }
+                    FrameBeginResult::Wait(_) => return Ok(false),
+                    FrameBeginResult::Expired(summary) => {
+                        self.recorder.record(&summary);
+                        return Ok(false);
+                    }
                     FrameBeginResult::Idle => return Err("animation demand was lost".into()),
                 }
             } else {
                 None
             };
+            let requested = now();
             let (index, suboptimal) = self.swapchain_api.acquire_next_image(
                 self.swapchain,
                 2_000_000_000,
                 self.available,
                 vk::Fence::null(),
             )?;
+            let acquired = now();
             if suboptimal {
                 return Err("swapchain changed during fixed-size probe".into());
             }
@@ -662,7 +730,7 @@ impl Renderer {
                 self.fence,
             )?;
             self.initialized[image_index] = true;
-            let present_id = self.submitted + 1;
+            let present_id = self.warmup + self.submitted + 1;
             let times = [vk::PresentTimeGOOGLE::default()
                 .present_id(present_id)
                 .desired_present_time(raw_target)];
@@ -691,11 +759,22 @@ impl Renderer {
                 self.tracker
                     .register(key, frame.plan().frame_index)
                     .map_err(|error| format!("registration: {error:?}"))?;
-                let _ = self
-                    .driver
-                    .submit_frame(frame, FrameSubmission::reported(now()));
+                let submission =
+                    FrameSubmission::reported(now()).with_buffer_wait(requested, acquired);
+                self.recorder.end_frame(&frame);
+                if let Some(evicted) = self.driver.submit_frame(frame, submission).summary {
+                    return Err(format!(
+                        "frame {} evicted before presentation feedback arrived",
+                        evicted.frame_index
+                    )
+                    .into());
+                }
             }
-            self.submitted += 1;
+            if warming {
+                self.warmup += 1;
+            } else {
+                self.submitted += 1;
+            }
             if let Some(wait) = &self.wait {
                 // Wait completion is backpressure only. It never produces an
                 // actual presentation timestamp or resolves a tracked frame.
@@ -706,10 +785,14 @@ impl Renderer {
         Ok(false)
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Result<()> {
+        println!(
+            "startup: {} submissions, {} early reports beyond tolerance",
+            self.warmup, self.warmup_early
+        );
         self.errors_ns.sort_unstable();
         println!(
-            "PASS: {} scheduled frames, {} real GOOGLE reports, {} successful KHR present waits, {} pending tracked frames",
+            "{} scheduled frames, {} real GOOGLE reports, {} successful KHR present waits, {} pending tracked frames",
             FRAMES,
             self.resolved,
             self.waits,
@@ -730,6 +813,77 @@ impl Renderer {
             self.tb
                 .ticks_to_nanos(self.driver.scheduler().present_latency_ticks())
         );
+        self.analyze_pacing()
+    }
+
+    fn analyze_pacing(&self) -> Result<()> {
+        self.recorder.sync(now());
+        let snapshot = self.runtime.snapshot();
+        if let Some(path) = std::env::var_os("FRAMECLOCK_CAPTURE") {
+            let file = std::fs::File::create_new(&path)?;
+            let mut writer = CaptureWriter::new(std::io::BufWriter::new(file))?;
+            writer.write_snapshot(&snapshot)?;
+            writer.finish()?;
+            println!("Footfall capture: {path:?}");
+        }
+        let trace = Trace::from_snapshot(&OwnedSnapshot::from(snapshot));
+        let tolerance = StdDuration::from_nanos(self.tb.ticks_to_nanos(self.refresh.ticks()) / 2);
+        let pacing = trace.pacing(tolerance);
+        let basis = pacing.presentation_basis();
+        println!(
+            "Footfall: {} reported presents, {} unplaced points, {} missed commits, {} stutters",
+            basis.observed,
+            pacing.unplaced_points(),
+            pacing.deadlines().missed,
+            pacing.stutters()
+        );
+        // Pacing::buffer_waits filters out waits below the pacing tolerance.
+        // Here even sub-refresh waits matter for diagnosing an early report.
+        let waits = DurationStats::of(pacing.frames().iter().filter_map(FramePacing::buffer_wait));
+        println!(
+            "host timer: {:?}, median spacing {:?}, median buffer wait {:?}, max {:?}",
+            pacing.opportunities(),
+            pacing.opportunity_intervals().median(),
+            waits.median(),
+            waits.max()
+        );
+        for kind in [FramePointKind::Predicted, FramePointKind::Target] {
+            let error = pacing.prediction_error(kind);
+            println!(
+                "{kind:?} (±{tolerance:?}): {} early, {} within, {} late",
+                error.early.count(),
+                error.within(),
+                error.late.count()
+            );
+        }
+        if basis.observed != u64::from(FRAMES) || pacing.unplaced_points() != 0 {
+            return Err("incomplete Footfall presentation evidence".into());
+        }
+        for &(present, index, early) in &self.violations {
+            let frame = pacing.frame(index).ok_or("missing Footfall frame")?;
+            println!(
+                "present {present} (frame {index}) {early} ns before request: \
+                start {:?}, submitted {:?}, shown {:?}, predicted {:?}, target {:?}, \
+                buffer wait {:?}, cadence {:?}, plan {:?}",
+                frame.scheduled(),
+                frame.submitted(),
+                frame.presented(),
+                frame.predicted(),
+                frame.target(),
+                frame.buffer_wait(),
+                frame.cadence(),
+                frame.plan()
+            );
+        }
+        if !self.violations.is_empty() {
+            return Err(format!(
+                "{} presents preceded the request by more than half a refresh plus 1 µs",
+                self.violations.len()
+            )
+            .into());
+        }
+        println!("PASS");
+        Ok(())
     }
 }
 
@@ -795,6 +949,21 @@ impl ApplicationHandler for Probe {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let WindowEvent::Occluded(hidden) = event {
+            static VISIBILITY: EventDesc = EventDesc::new("window visibility");
+            let Some(renderer) = self.renderer.as_mut() else {
+                return;
+            };
+            renderer.visible = !hidden;
+            let submitted = renderer.submitted + renderer.warmup;
+            println!("occluded={hidden} after {submitted} submissions");
+            footfall_core::message_with(
+                &VISIBILITY,
+                ContextHandle::ROOT,
+                if hidden { "occluded" } else { "visible" },
+                &Args::none().with("submitted", submitted),
+            );
+        }
         if event == WindowEvent::CloseRequested {
             self.error = Some("probe closed before completion".into());
             event_loop.exit();
@@ -805,14 +974,15 @@ impl ApplicationHandler for Probe {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        let started = Instant::now();
         match renderer.frame() {
             Ok(true) => event_loop.exit(),
             Ok(false) => {
-                // The native timing request controls display. This host timer
-                // bounds CPU production; acquire and optional present waits
-                // provide the native backpressure.
-                let wake = Instant::now()
-                    + StdDuration::from_nanos(renderer.tb.ticks_to_nanos(renderer.refresh.ticks()));
+                // Count rendering and the present wait toward this interval.
+                // Sleeping a full refresh after both slows the host down.
+                let interval =
+                    StdDuration::from_nanos(renderer.tb.ticks_to_nanos(renderer.refresh.ticks()));
+                let wake = started + interval;
                 self.wake = Some(wake);
                 event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
             }
@@ -835,5 +1005,18 @@ pub(super) fn run() {
     if let Some(error) = probe.error {
         eprintln!("FAIL: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warming_up;
+
+    #[test]
+    fn measurement_starts_on_a_visible_primed_surface_and_never_restarts() {
+        assert!(warming_up(0, true, 2, 3));
+        assert!(warming_up(0, false, 12, 3));
+        assert!(!warming_up(0, true, 3, 3));
+        assert!(!warming_up(1, false, 3, 3));
     }
 }

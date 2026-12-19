@@ -1102,8 +1102,13 @@ name = "platform_timing_probe"
 version = "0.0.1"
 dependencies = [
  "ash",
+ "footfall_analysis",
+ "footfall_core",
+ "footfall_runtime",
+ "footfall_session",
  "frameclock",
  "frameclock_android",
+ "frameclock_footfall",
  "frameclock_vulkan",
  "ndk-sys",
  "objc2 0.6.4",

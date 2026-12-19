@@ -22,6 +22,11 @@ ash = { version = "0.38", default-features = false }
 ndk-sys = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+frameclock_footfall = { path = "../../frameclock_footfall" }
+footfall_analysis.workspace = true
+footfall_core.workspace = true
+footfall_runtime.workspace = true
+footfall_session = "0.2.0"
 ash = { version = "0.38", default-features = false, features = [
   "loaded",
   "std",
