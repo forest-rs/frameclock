@@ -6,6 +6,8 @@
 
 - Schedule display work from demand, refresh constraints and presentation
   evidence with a retained driver or a low-level scheduler.
+- Use `FrameDriver::next_frame_wake` to choose between requesting a redraw,
+  setting a timer and sleeping until new work arrives.
 - Adapt cadence and pipeline depth, account for buffer waits and drain
   persistent queues. Handle synchronous resize outside pacing.
 - Inspect typed frame summaries. See [migration notes](README.md#migration-notes)
