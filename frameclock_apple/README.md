@@ -437,9 +437,19 @@ full screen about 16 ms, two refreshes. Either way frames were shown within
 
 The features are independent, so enabling one never removes another's types.
 
-This crate keeps its own implementation `no_std`, but the selected Objective-C
-framework bindings currently require `std`. It is validated on supported Apple
-targets instead of the workspace's generic `x86_64-unknown-none` no-std target.
+The Objective-C framework bindings require `std`. The legacy macOS
+`cv-display-link` feature also enables this crate's `std` feature for
+callback synchronization. The other links use only `core` and `alloc`
+in this crate.
+
+## Migration from earlier Git revisions
+
+Use `CaDisplayLink::new(callback, output)` without the former main-thread
+marker. Create, start and keep the link on the thread running its run loop.
+`CvDisplayLink::new` still takes a main-thread marker. When using
+`CvDisplayLink::on_link_thread`, the owner waits for any running callback
+at teardown. Keep that callback independent of the owner thread to avoid a
+deadlock.
 
 ## Minimum Supported Rust Version (MSRV)
 

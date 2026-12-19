@@ -19,8 +19,8 @@
 //! It intentionally does not own `CALayer` trees, renderers, windows, or app
 //! event-loop policy.
 //!
-//! This crate keeps its own implementation `no_std`, but the selected
-//! Objective-C framework bindings currently require `std`. It is intended to be
+//! The legacy macOS `cv-display-link` feature enables `std` for callback
+//! synchronization. The Objective-C bindings also require `std`. This crate should be
 //! validated on supported Apple targets, not on generic no-std targets such as
 //! `x86_64-unknown-none`.
 
@@ -31,6 +31,8 @@
 )]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 mod mach_time;
 mod wake;

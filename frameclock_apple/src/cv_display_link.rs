@@ -4,14 +4,15 @@
 //! `CVDisplayLink` integration for predictive frame timing.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use core::cell::{RefCell, UnsafeCell};
+use core::cell::RefCell;
 use core::ffi::c_void;
 use core::fmt;
 use core::marker::PhantomData;
-use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use dispatch2::{DispatchQueue, MainThreadBound};
 use frameclock::time::Timebase;
@@ -87,35 +88,24 @@ impl TickGate {
     }
 }
 
-/// A callback that runs on the display link's own thread.
-struct OnLinkThread {
-    callback: UnsafeCell<Box<dyn FnMut(FrameTick) + Send>>,
-    /// Whether a tick is running the callback, so no other one does.
-    running: AtomicBool,
-    /// Set when the link is dropped, so no tick runs the callback after.
-    closed: AtomicBool,
-}
+type LinkCallback = Box<dyn FnMut(FrameTick) + Send>;
+
+/// A tick never waits for another invocation. Closing waits for any
+/// current invocation and prevents a callback already looked up from running.
+struct OnLinkThread(Mutex<Option<LinkCallback>>);
 
 impl OnLinkThread {
     fn run(&self, tick: FrameTick) {
-        if self.running.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if !self.closed.load(Ordering::SeqCst) {
-            // SAFETY: `running` was false and is now true, so this is the
-            // only access until it is cleared below.
-            let callback = unsafe { &mut *self.callback.get() };
+        if let Ok(mut slot) = self.0.try_lock()
+            && let Some(callback) = slot.as_mut()
+        {
             callback(tick);
         }
-        self.running.store(false, Ordering::SeqCst);
     }
 
-    /// Stops ticks from running the callback, waiting for one that is.
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        while self.running.load(Ordering::SeqCst) {
-            core::hint::spin_loop();
-        }
+        let callback = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(callback);
     }
 }
 
@@ -131,6 +121,57 @@ struct CallbackState {
     delivery: Delivery,
     output: OutputId,
     timebase: Timebase,
+}
+
+// Core Video borrows its user data. Pass an opaque, never-reused number
+// instead of a pointer whose lifetime would depend on stop joining every
+// callback. Hold the registry lock only to acquire ownership and a ticket.
+struct Registry {
+    last: usize,
+    links: BTreeMap<usize, Arc<CallbackState>>,
+}
+
+static REGISTRY: RwLock<Registry> = RwLock::new(Registry {
+    last: 0,
+    links: BTreeMap::new(),
+});
+
+struct Registration(usize);
+
+impl Registration {
+    fn new(state: Arc<CallbackState>) -> Self {
+        let mut registry = REGISTRY.write().unwrap();
+        let id = registry
+            .last
+            .checked_add(1)
+            .expect("exhausted display link identifiers");
+        registry.last = id;
+        registry.links.insert(id, state);
+        Self(id)
+    }
+
+    fn tick(id: usize) -> Option<(Arc<CallbackState>, u64)> {
+        let registry = REGISTRY.read().unwrap();
+        let state = registry.links.get(&id)?;
+        let number = match &state.delivery {
+            Delivery::MainThread(shared) => shared.gate.dispatch(),
+            Delivery::LinkThread(_) => 0,
+        };
+        Some((Arc::clone(state), number))
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let state = REGISTRY.write().unwrap().links.remove(&self.0);
+        // Never run a host destructor while holding the registry lock.
+        if let Some(state) = state {
+            match &state.delivery {
+                Delivery::MainThread(shared) => shared.gate.invalidate(),
+                Delivery::LinkThread(link) => link.close(),
+            }
+        }
+    }
 }
 
 /// Safe wrapper around `CVDisplayLink` that produces [`FrameTick`] events.
@@ -149,7 +190,8 @@ struct CallbackState {
 /// a host that renders there. Nothing waits for the main thread.
 pub struct CvDisplayLink {
     raw: CFRetained<CVDisplayLinkRaw>,
-    state: Pin<Box<CallbackState>>,
+    _registration: Registration,
+    state: Arc<CallbackState>,
     /// A main-thread callback must be dropped on the main thread, so the
     /// link stays on the thread that made it.
     _main_thread: PhantomData<MainThreadMarker>,
@@ -217,7 +259,8 @@ impl CvDisplayLink {
     /// owning its driver and renderer there, avoids the wait for the main
     /// queue that [`new`](Self::new)'s ticks take. A tick that arrives while
     /// the callback is still running is dropped, and none runs it once the
-    /// link is dropped.
+    /// link is dropped. Dropping the link waits for a running callback, so
+    /// avoid waiting synchronously for the owner thread from the callback.
     ///
     /// # Errors
     ///
@@ -227,11 +270,7 @@ impl CvDisplayLink {
         F: FnMut(FrameTick) + Send + 'static,
     {
         Self::with_delivery(
-            Delivery::LinkThread(OnLinkThread {
-                callback: UnsafeCell::new(Box::new(callback)),
-                running: AtomicBool::new(false),
-                closed: AtomicBool::new(false),
-            }),
+            Delivery::LinkThread(OnLinkThread(Mutex::new(Some(Box::new(callback))))),
             output,
         )
     }
@@ -241,7 +280,7 @@ impl CvDisplayLink {
         reason = "CVDisplayLink API is deprecated by Apple but still functional"
     )]
     fn with_delivery(delivery: Delivery, output: OutputId) -> Result<Self, CvDisplayLinkError> {
-        let state = Box::pin(CallbackState {
+        let state = Arc::new(CallbackState {
             delivery,
             output,
             timebase: crate::mach_time::timebase(),
@@ -257,16 +296,18 @@ impl CvDisplayLink {
         let raw_nn = NonNull::new(link_ptr).ok_or(CvDisplayLinkError::CreateFailed(ret))?;
         let raw = unsafe { CFRetained::from_raw(raw_nn) };
 
-        let state_ptr: *const CallbackState = &*state;
-        let ret = unsafe {
-            raw.set_output_callback(Some(display_link_callback), state_ptr as *mut c_void)
-        };
+        let registration = Registration::new(Arc::clone(&state));
+        // SAFETY: Core Video passes this opaque value back unchanged. The
+        // callback never dereferences it, even after registration ends.
+        let token = core::ptr::without_provenance_mut(registration.0);
+        let ret = unsafe { raw.set_output_callback(Some(display_link_callback), token) };
         if ret != kCVReturnSuccess {
             return Err(CvDisplayLinkError::CallbackFailed(ret));
         }
 
         Ok(Self {
             raw,
+            _registration: registration,
             state,
             _main_thread: PhantomData,
         })
@@ -356,11 +397,6 @@ impl Drop for CvDisplayLink {
         if self.raw.is_running() {
             let _ = self.raw.stop();
         }
-        match &self.state.delivery {
-            // Queued ticks keep the callback alive but must not run it.
-            Delivery::MainThread(shared) => shared.gate.invalidate(),
-            Delivery::LinkThread(on_link_thread) => on_link_thread.close(),
-        }
     }
 }
 
@@ -372,7 +408,9 @@ unsafe extern "C-unwind" fn display_link_callback(
     _flags_out: NonNull<u64>,
     user_info: *mut c_void,
 ) -> i32 {
-    let state = unsafe { &*(user_info.cast::<CallbackState>()) };
+    let Some((state, number)) = Registration::tick(user_info.addr()) else {
+        return kCVReturnSuccess;
+    };
 
     let out_ts = unsafe { in_output_time.as_ref() };
 
@@ -402,7 +440,6 @@ unsafe extern "C-unwind" fn display_link_callback(
             return kCVReturnSuccess;
         }
     };
-    let number = shared.gate.dispatch();
     DispatchQueue::main().exec_async(move || {
         if !shared.gate.is_current(number) {
             // A newer tick is queued behind this one, or the link stopped.
@@ -473,13 +510,9 @@ mod tests {
 
     fn counting(count: &Arc<AtomicU64>) -> OnLinkThread {
         let count = Arc::clone(count);
-        OnLinkThread {
-            callback: UnsafeCell::new(Box::new(move |_| {
-                count.fetch_add(1, Ordering::Relaxed);
-            })),
-            running: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-        }
+        OnLinkThread(Mutex::new(Some(Box::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        }))))
     }
 
     #[test]
@@ -499,8 +532,27 @@ mod tests {
     fn a_link_thread_tick_skips_a_callback_already_running() {
         let count = Arc::new(AtomicU64::new(0));
         let on_link_thread = counting(&count);
-        on_link_thread.running.store(true, Ordering::SeqCst);
+        let _busy = on_link_thread.0.lock().unwrap();
         on_link_thread.run(tick());
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn retiring_a_link_cancels_in_flight_and_late_callbacks() {
+        let count = Arc::new(AtomicU64::new(0));
+        let registration = Registration::new(Arc::new(CallbackState {
+            delivery: Delivery::LinkThread(counting(&count)),
+            output: OutputId(0),
+            timebase: Timebase::NANOS,
+        }));
+        let id = registration.0;
+        let (in_flight, _) = Registration::tick(id).unwrap();
+        drop(registration);
+        assert!(Registration::tick(id).is_none());
+        let Delivery::LinkThread(link) = &in_flight.delivery else {
+            panic!("expected link-thread delivery");
+        };
+        link.run(tick());
         assert_eq!(count.load(Ordering::Relaxed), 0);
     }
 
