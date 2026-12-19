@@ -1,5 +1,6 @@
 [package]
 name = "frameclock_simulated"
+default-run = "frameclock_simulated"
 description = "Deterministic frameclock scheduler and diagnostics example"
 publish = false
 version.workspace = true
