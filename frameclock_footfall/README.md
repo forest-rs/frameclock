@@ -11,7 +11,8 @@
 then say which frames missed the display, by how much, and what their work did
 differently.
 
-The crate is `no_std` and holds no state beyond the platform's timebase.
+The crate is `no_std`. Its recorder holds only the clock mapping and the
+stream and context identifiers.
 Without an installed Footfall backend every call does nothing.
 
 ## Core Flow
@@ -86,6 +87,38 @@ through the clock syncs `Recorder::sync` records, and `Trace::pacing` judges
 each frame on time, late, dropped, skipped, or submitted late from them.
 `Pacing::prediction_error` compares the predicted, target, and expected times
 with when frames were shown.
+
+## Several windows in one capture
+
+All recorders share `HOST_CLOCK`. If the windows already read the same clock
+from the same origin, give each a stream and use its timestamps unchanged.
+If each window starts its own elapsed timer, align its zero to a common
+monotonic origin chosen before the first window opened.
+
+```rust
+use footfall_core::FrameStream;
+use frameclock::{HostTime, time::Timebase};
+use frameclock_footfall::Recorder;
+
+// This window opened 250 ms after the process clock started.
+let recorder = Recorder::new(Timebase::NANOS)
+    .with_stream(FrameStream::new(2))
+    .with_clock_anchor(HostTime(0), HostTime(250_000_000));
+let reading = recorder.reading(HostTime(1_000_000)).unwrap();
+assert_eq!(reading.ticks(), 251_000_000);
+```
+
+The two anchor readings must describe one instant at the same tick rate.
+Keep the original recorder for late reports from a retired driver. Give
+the replacement its own anchor and stream generation.
+
+**Migration.** If the host translates timestamps by hand, replace that
+conversion with one anchor per driver. Pass local readings to `sync` and
+the original opportunities and summaries to `opportunity` and `record`.
+This also translates both buffer acquisition timestamps. Intervals, work
+durations and safety margins stay unchanged. Use `reading` for the host
+half of a GPU clock pair. Readings outside the shared clock's range
+return `None` and the recorder omits those timestamps.
 
 ## Footfall Version
 
