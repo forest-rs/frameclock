@@ -388,17 +388,16 @@ pub enum FrameBeginResult {
     Expired(FrameTimingSummary),
 }
 
-/// What releases a planned frame whose start has not arrived.
+/// How the host should wake for frame work.
 ///
-/// Returned in [`FrameBeginResult::Wait`].
+/// Returned in [`FrameBeginResult::Wait`] and by [`FrameDriver::next_frame_wake`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameWait {
-    /// A later tick starts the frame.
+    /// The host needs another frame opportunity.
     ///
-    /// Its hints [start frames at a tick](crate::PresentHints::starting_at_tick)
-    /// and the cadence holds it back. Call [`FrameDriver::begin_frame`] from
-    /// the next frame callback as usual, and keep callbacks coming while
-    /// [`FrameDriver::needs_tick`] is true. There is no time to wake at.
+    /// Request a redraw to plan new demand or keep callbacks coming for a
+    /// queued frame that [starts at a tick](crate::PresentHints::starting_at_tick).
+    /// Call [`FrameDriver::begin_frame`] with that opportunity.
     NextTick,
     /// The host starts the frame by waking at this time.
     ///
@@ -461,9 +460,9 @@ enum DriverBeginResult {
 /// 5. A frame submitted with [`FrameSubmission::reported`] is resolved later:
 ///    call [`report_frame`](Self::report_frame) with its index and
 ///    [`FrameReport`] when the host learns what became of it.
-/// 6. After submit or discard, call
-///    [`has_pending_demand`](Self::has_pending_demand). If it is true, request
-///    another redraw so weaker retained demand can be planned on a fresh turn.
+/// 6. Before sleeping, check [`next_frame_wake`](Self::next_frame_wake) for
+///    the next redraw or timer. Hosts driven by a callback source can keep
+///    it running while [`needs_tick`](Self::needs_tick) is true.
 ///
 /// This keeps demand preemption, feedback observation, and summary construction
 /// inside `frameclock`. The driver also owns `FramePlan::frame_index`, and it
@@ -580,8 +579,8 @@ impl FrameDriver {
 
     /// Returns whether demand is waiting for another planning turn.
     ///
-    /// Hosts usually request another redraw after consuming a ready
-    /// [`PlannedFrame`] when this returns `true`.
+    /// Weaker demand can be waiting behind a queued frame. Use
+    /// [`Self::next_frame_wake`] to decide when to request a redraw.
     #[must_use]
     pub const fn has_pending_demand(&self) -> bool {
         !self.pending_demand.is_empty()
@@ -589,8 +588,8 @@ impl FrameDriver {
 
     /// Returns whether the host should keep frame callbacks coming.
     ///
-    /// This is true while demand waits to be planned, a queued frame waits
-    /// for a later tick, or a [deferred](FrameSubmission::deferred)
+    /// This is true while demand waits to be planned, a frame is queued
+    /// (including one with a timer), or a [deferred](FrameSubmission::deferred)
     /// submission waits for the tick whose
     /// [`FrameTick::prev_actual_present`] resolves it. A host that requests
     /// each callback, such as a Wayland or X11 host, requests the next one
@@ -599,6 +598,26 @@ impl FrameDriver {
     #[must_use]
     pub const fn needs_tick(&self) -> bool {
         self.has_pending_demand() || self.pending_frame.is_some() || self.pending_feedback.is_some()
+    }
+
+    /// Returns the next wake for planning or starting a frame.
+    ///
+    /// Read this before sleeping, after handling demand and redraws. For
+    /// [`FrameWait::NextTick`], request a redraw or another platform callback.
+    /// For [`FrameWait::Until`], merge the time with application timers and
+    /// wake without adding demand. A queued plan takes precedence over work
+    /// retained behind it. Preempting input replaces its wake immediately.
+    ///
+    /// `None` means there is no frame work to wake for. Hosts that use
+    /// [deferred feedback](FrameSubmission::deferred) must also keep their
+    /// callback source running while [`Self::needs_tick`] is true.
+    #[must_use]
+    pub const fn next_frame_wake(&self) -> Option<FrameWait> {
+        match &self.pending_frame {
+            Some(frame) => Some(frame.wait()),
+            None if self.has_pending_demand() => Some(FrameWait::NextTick),
+            None => None,
+        }
     }
 
     /// Returns the currently queued frame, if any.
@@ -615,6 +634,9 @@ impl FrameDriver {
     }
 
     /// Returns the frame-start time for the queued plan, if any.
+    ///
+    /// This includes starts that require a callback. Use
+    /// [`Self::next_frame_wake`] when arming a timer.
     #[must_use]
     pub const fn next_frame_start(&self) -> Option<HostTime> {
         match self.pending_frame {
@@ -1516,6 +1538,42 @@ mod tests {
     }
 
     #[test]
+    fn redraw_host_waits_for_the_plan_even_with_retained_work() {
+        let mut driver = driver();
+        assert_eq!(driver.next_frame_wake(), None);
+        driver.request(FrameDemand::ANIMATION);
+        assert_eq!(driver.next_frame_wake(), Some(FrameWait::NextTick));
+        let FrameBeginResult::Wait(FrameWait::Until(start)) = begin_at(&mut driver, 0) else {
+            panic!("animation should arm a timer");
+        };
+        driver.request(FrameDemand::BACKGROUND);
+        // Even an unsolicited early redraw must not start a redraw loop.
+        assert!(matches!(
+            begin_at(&mut driver, 1),
+            FrameBeginResult::Wait(_)
+        ));
+        assert_eq!(driver.next_frame_wake(), Some(FrameWait::Until(start)));
+        let FrameBeginResult::Ready(frame) = driver.begin_pending_frame(start) else {
+            panic!("the timer should release the queued animation");
+        };
+        let _ = driver.discard_frame(frame);
+        assert_eq!(driver.next_frame_wake(), Some(FrameWait::NextTick));
+        assert!(matches!(
+            begin_at(&mut driver, 100),
+            FrameBeginResult::Wait(_)
+        ));
+        driver.request(FrameDemand::INPUT);
+        assert_eq!(driver.next_frame_wake(), Some(FrameWait::NextTick));
+        let frame = ready_at(&mut driver, 101);
+        assert_eq!(
+            frame.plan().demand,
+            FrameDemand::BACKGROUND | FrameDemand::INPUT
+        );
+        let _ = driver.discard_frame(frame);
+        assert_eq!(driver.next_frame_wake(), None);
+    }
+
+    #[test]
     fn weaker_demand_waits_behind_queued_plan() {
         let mut driver = driver();
         driver.request(FrameDemand::ANIMATION);
@@ -2302,6 +2360,7 @@ mod tests {
         let submit = driver.submit_frame(frame, FrameSubmission::deferred(HostTime(50)));
         assert!(submit.awaiting_actual_present);
         assert!(!driver.has_pending_demand());
+        assert_eq!(driver.next_frame_wake(), None);
         assert!(
             driver.needs_tick(),
             "pausing now would strand the frame's summary"
@@ -2494,6 +2553,7 @@ mod tests {
                 .result,
             FrameBeginResult::Wait(FrameWait::NextTick)
         ));
+        assert_eq!(driver.next_frame_wake(), Some(FrameWait::NextTick));
         assert!(matches!(
             driver.begin_pending_frame(HostTime(2_000)),
             FrameBeginResult::Wait(FrameWait::NextTick)
@@ -2572,6 +2632,7 @@ mod tests {
         assert_eq!(plan.frame_index, 0);
         assert!(driver.pending_frame().is_none());
         assert!(!driver.has_pending_demand());
+        assert_eq!(driver.next_frame_wake(), None);
     }
 
     #[test]
@@ -2645,6 +2706,9 @@ mod tests {
             panic!("a wake after the deadline must expire the frame");
         };
         assert_eq!(summary.drop_reason, Some(FrameDropReason::MissedDeadline));
+        assert_eq!(driver.next_frame_wake(), None);
+        driver.request(summary.demand);
+        assert_eq!(driver.next_frame_wake(), Some(FrameWait::NextTick));
     }
 
     #[test]
