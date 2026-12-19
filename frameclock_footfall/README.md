@@ -84,8 +84,9 @@ with when frames were shown.
 
 ## Footfall Version
 
-This crate uses Footfall from git, pinned to a commit with the changes that will
-be Footfall 0.2, until that release is published.
+Use Footfall 0.2 for both recording and analysis. The recorder and the
+installed backend must share one copy of `footfall_core`. Check for duplicate
+versions with `cargo tree -d` if a trace has no frame events.
 
 ## Minimum Supported Rust Version (MSRV)
 

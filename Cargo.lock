@@ -316,8 +316,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "footfall_analysis"
-version = "0.1.0"
-source = "git+https://github.com/forest-rs/footfall?rev=4a5eab5b07ff167ad64e1a87ba1caf245041dc97#4a5eab5b07ff167ad64e1a87ba1caf245041dc97"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f23dce820cfe53a39e91928aa1ac4d477001850017522482baaa3d68d9dede9"
 dependencies = [
  "footfall_core",
  "footfall_runtime",
@@ -327,13 +328,15 @@ dependencies = [
 
 [[package]]
 name = "footfall_core"
-version = "0.1.0"
-source = "git+https://github.com/forest-rs/footfall?rev=4a5eab5b07ff167ad64e1a87ba1caf245041dc97#4a5eab5b07ff167ad64e1a87ba1caf245041dc97"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81209ef1cee55968ced92e5489f78516eee23524b0e2c17661da52dcd5321338"
 
 [[package]]
 name = "footfall_runtime"
-version = "0.1.0"
-source = "git+https://github.com/forest-rs/footfall?rev=4a5eab5b07ff167ad64e1a87ba1caf245041dc97#4a5eab5b07ff167ad64e1a87ba1caf245041dc97"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf31ac21426cc0e5ceffe0cc81388c1233ad17497728a9584ba1f84c0ceca1f8"
 dependencies = [
  "footfall_core",
  "hashbrown 0.17.1",
@@ -341,8 +344,9 @@ dependencies = [
 
 [[package]]
 name = "footfall_session"
-version = "0.1.0"
-source = "git+https://github.com/forest-rs/footfall?rev=4a5eab5b07ff167ad64e1a87ba1caf245041dc97#4a5eab5b07ff167ad64e1a87ba1caf245041dc97"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "665b89b8ac534b819262bc0f2d09bf164f1c5193d258b22292f04220a0f6c480"
 dependencies = [
  "footfall_core",
  "footfall_runtime",
