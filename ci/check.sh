@@ -27,6 +27,7 @@ check_workspace() {
     RUSTDOCFLAGS="-D warnings" cargo doc --locked "${packages[@]}" --all-features --no-deps
     cargo +1.88 check --locked "${portable[@]}" "${native[@]}" --all-features
     cargo run --locked -p frameclock_simulated
+    cargo run --locked -p frameclock_simulated --bin pacing
     cargo run --locked -p platform_timing_probe
 }
 

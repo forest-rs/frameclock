@@ -25,6 +25,11 @@ when the frame was shown.
 
 - `cargo run -p frameclock_simulated` simulates 90 frames with four deliberate
   misses. It needs no display.
+- `cargo run -p frameclock_simulated --bin pacing` compares fixed and adaptive
+  depth at 60 and 120 Hz. The CSV reports 360 build-start gaps and CPU commit
+  overruns per case after 180 warm-up frames. Compare eager redraws,
+  refresh-aligned redraws with timers and callback-only starts on the same
+  workload. These simulations have no presentation feedback.
 - `cargo run -p winit_paced_redraw` demonstrates demand, timers and resize
   handling with synthetic rendering.
 - `cargo run -p platform_timing_probe` checks a synthetic Android timeline
