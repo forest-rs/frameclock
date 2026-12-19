@@ -28,9 +28,15 @@
 //! time still misses its timeline.
 //!
 //! Keep the selected timeline ID with the frame. [`SelectedTimeline::bind`]
-//! refuses a plan that silently moves its native target or deadline. This is
-//! deliberately executable API-pressure detection during the pre-release
-//! experiment; native presentation must never use a mismatched vsync token.
+//! checks output, target, deadline and callback scheduling. The plan does
+//! not carry the Android vsync ID. Keep the selection from the releasing
+//! callback even if another callback offers identical times.
+//!
+//! # Migration
+//!
+//! Exhaustive matches on the experimental [`TimelineError`] must now handle
+//! [`TimelineError::WrongOutput`] and [`TimelineError::NotCallbackFrame`].
+//! Submit a synchronous resize independently of the native callback token.
 //!
 //! The API 33 fields and deadline semantics come from the
 //! [NDK Choreographer reference](https://developer.android.com/ndk/reference/group/choreographer).
@@ -70,6 +76,10 @@ pub enum TimelineError {
     NoFeasibleTimeline,
     /// The required readiness lead cannot be subtracted from the deadline.
     BudgetOutOfRange,
+    /// The selected timeline belongs to a different display.
+    WrongOutput,
+    /// A synchronous or timer-driven frame cannot claim a callback's token.
+    NotCallbackFrame,
     /// The scheduler moved the target to a time not named by the chosen vsync ID.
     TargetMoved,
     /// The scheduler granted submission time beyond the selected resource's limit.
@@ -378,6 +388,12 @@ impl SelectedTimeline {
     /// # Errors
     /// Returns an error when target identity, commit limit, or readiness differs.
     pub fn bind(self, plan: &FramePlan) -> Result<SubmissionTiming, TimelineError> {
+        if plan.output != self.opportunity.tick.output {
+            return Err(TimelineError::WrongOutput);
+        }
+        if plan.synchronous || !plan.starts_at_tick {
+            return Err(TimelineError::NotCallbackFrame);
+        }
         if plan.frame_start > self.opportunity.tick.now {
             return Err(TimelineError::WaitingForLaterFrame);
         }

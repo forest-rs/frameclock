@@ -68,6 +68,30 @@ fn ordinary_native_timeline_round_trips_through_the_driver() {
     assert_eq!(timing.vsync_id, 20);
     assert_eq!(timing.expected_present, HostTime(16_000_000));
     assert_eq!(timing.commit_deadline, HostTime(10_000_000));
+
+    // Two displays can offer the same times without sharing a vsync ID.
+    let other = FrameTimelines {
+        frame_time: HostTime(0),
+        preferred_index: 0,
+        timelines: &[FrameTimeline::new(21, 16_000_000, 12_000_000).unwrap()],
+    }
+    .select(
+        HostTime(1_000_000),
+        FrameBudget {
+            build: Duration(1_000_000),
+            ready_lead: Duration(2_000_000),
+        },
+        Some(Duration(8_000_000)),
+        DisplayTiming::fixed(Duration(8_000_000)),
+        OutputId(1),
+    )
+    .unwrap();
+    assert_eq!(other.bind(&frame.plan()), Err(TimelineError::WrongOutput));
+    let resize = driver.begin_synchronous_frame(HostTime(1_000_000));
+    assert_eq!(
+        selected.bind(&resize.plan()),
+        Err(TimelineError::NotCallbackFrame)
+    );
 }
 
 #[test]
