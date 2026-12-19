@@ -51,10 +51,12 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
   "CFCGTypes",
 ] }
+dispatch2 = { version = "0.3", default-features = false, features = ["alloc"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-video = { version = "0.3", optional = true, default-features = false, features = [
   "CVDisplayLink",
   "CVBase",
   "CVReturn",
   "CVHostTime",
 ] }
-dispatch2 = { version = "0.3", default-features = false, features = ["alloc"] }
