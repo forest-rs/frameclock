@@ -55,6 +55,11 @@ pub enum DegradationPolicy {
 /// [`FrameDriver::new`](crate::FrameDriver::new).
 #[derive(Clone, Copy, Debug)]
 pub struct SchedulerConfig {
+    /// Keep consecutive pacing-only redraws on a monotonic schedule in
+    /// [`FrameDriver`](crate::FrameDriver). Enabled by [`Self::pacing_only`].
+    /// Disable this if the host already regulates redraws. Predictive,
+    /// variable-refresh and resource-bound opportunities keep their own timing.
+    pub pace_redraws: bool,
     /// Initial pipeline depth.
     ///
     /// A value of 1 means no extra whole-frame lookahead. Higher values shift
@@ -208,6 +213,7 @@ impl SchedulerConfig {
     #[must_use]
     pub const fn predictive(timebase: Timebase) -> Self {
         Self {
+            pace_redraws: false,
             initial_depth: 1,
             min_depth: 1,
             max_depth: 3,
@@ -234,6 +240,7 @@ impl SchedulerConfig {
     #[must_use]
     pub const fn estimated(timebase: Timebase) -> Self {
         Self {
+            pace_redraws: false,
             initial_depth: 1,
             min_depth: 1,
             max_depth: 3,
@@ -260,6 +267,7 @@ impl SchedulerConfig {
     #[must_use]
     pub const fn pacing_only(timebase: Timebase) -> Self {
         Self {
+            pace_redraws: true,
             initial_depth: 1,
             min_depth: 1,
             max_depth: 3,

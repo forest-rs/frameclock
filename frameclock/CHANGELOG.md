@@ -4,6 +4,9 @@
 
 ### Added
 
+- Pace repeated redraws from a monotonic clock, start the first animation
+  immediately and count skipped callbacks toward the selected cadence.
+
 - Schedule display work from demand, refresh constraints and presentation
   evidence with a retained driver or a low-level scheduler.
 - Use `FrameDriver::next_frame_wake` to choose between requesting a redraw,

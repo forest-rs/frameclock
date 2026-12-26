@@ -164,6 +164,35 @@ mod tests {
     }
 
     #[test]
+    fn eager_redraws_follow_refreshes_even_when_the_build_cost_changes() {
+        for step in [16_666_667, 8_333_333] {
+            let policy = SchedulerConfig::pacing_only(Timebase::NANOS).degradation_policy;
+            let stats = simulate(Host::Eager, Duration(step), Work::Light, policy);
+            assert!(stats.gaps.iter().all(|&gap| gap == step));
+        }
+        let step = 16_666_667;
+        let stats = simulate(
+            Host::Eager,
+            Duration(step),
+            Work::Alternating,
+            DegradationPolicy::Fixed,
+        );
+        assert!(stats.gaps.iter().all(|&gap| gap == step));
+    }
+
+    #[test]
+    fn a_missed_callback_already_counts_toward_the_slower_cadence() {
+        let step = 16_666_667;
+        let stats = simulate(
+            Host::Callback,
+            Duration(step),
+            Work::Sustained,
+            DegradationPolicy::Fixed,
+        );
+        assert!(stats.gaps.iter().all(|&gap| gap == 2 * step));
+    }
+
+    #[test]
     fn burst_window_contains_two_complete_cycles() {
         let heavy = (CYCLE..CYCLE + SAMPLES)
             .filter(|&i| Work::Bursts.cost(i).ticks() == 19_000_000)

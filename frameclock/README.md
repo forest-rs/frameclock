@@ -126,6 +126,22 @@ demand, stronger-demand preemption, queued `PlannedFrame`s, feedback
 observation, and `FrameTimingSummary` construction. Hosts still own timers,
 redraw requests, renderer submission, and native presentation resources.
 
+### Portable redraws
+
+With `SchedulerConfig::pacing_only` and `FrameOpportunity::pacing_only`, the
+driver starts the first animation immediately. Subsequent redraws follow the
+selected cadence even if the event loop offers another frame immediately
+after submission. A late wake keeps the timer phase. Missed slots are skipped
+and an idle gap of two intervals starts a fresh schedule. Discrete input
+can interrupt a wait. A callback host counts refreshes spent building toward
+the slower cadence.
+
+Use a consistent nominal interval per display. Report a changed interval or
+output on the next opportunity to replan a pending timer. If your own limiter
+already regulates redraws, set `config.pace_redraws = false`. Predictive
+timing, variable refresh and hard resource deadlines retain their platform
+timing. None of these timer decisions establish when a frame was visible.
+
 ### When should the event loop wake?
 
 For a redraw-driven host, read `driver.next_frame_wake()` once before sleeping.
@@ -359,6 +375,10 @@ pacing-only timing.
 ## Migration Notes
 
 Applications following earlier Git revisions need these updates.
+
+- `SchedulerConfig` literals now require `pace_redraws`. The pacing-only
+  preset enables it. Set it to `false` for the previous per-opportunity
+  behavior. A first animation may return `Ready` immediately.
 
 - Redraw hosts can replace checks of `has_pending_demand()` and
   `next_frame_start()` with [`next_frame_wake()`](#when-should-the-event-loop-wake).
