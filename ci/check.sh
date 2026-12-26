@@ -31,6 +31,14 @@ check_workspace() {
     cargo run --locked -p platform_timing_probe
 }
 
+check_bevy() {
+    local manifest=bevy_frameclock/Cargo.toml
+    cargo fmt --manifest-path "$manifest" --check
+    cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
+    cargo test --manifest-path "$manifest" --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "$manifest" --locked --no-deps
+}
+
 check_cross() {
     local clocks=("${portable[@]}" -p frameclock_android -p frameclock_vulkan)
     for target in x86_64-unknown-none wasm32-unknown-unknown; do
@@ -66,9 +74,10 @@ if [[ $# -eq 0 ]]; then set -- host; fi
 for check in "$@"; do
     case "$check" in
         host) check_workspace ;;
+        bevy) check_bevy ;;
         cross) check_cross ;;
         package) check_packages ;;
         live) capture_pacing ;;
-        *) echo "Usage: $0 [host] [cross] [package] [live]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [host] [bevy] [cross] [package] [live]" >&2; exit 2 ;;
     esac
 done

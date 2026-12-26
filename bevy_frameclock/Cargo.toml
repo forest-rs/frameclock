@@ -1,0 +1,23 @@
+[package]
+name = "bevy_frameclock"
+description = "Schedule per-window Bevy application work with Frameclock"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/forest-rs/frameclock"
+readme = "README.md"
+publish = false
+
+# Bevy 0.20 needs Rust 1.95. Keep its lockfile and compiler floor local.
+[workspace]
+
+[dependencies]
+bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+frameclock = { path = "../frameclock" }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
