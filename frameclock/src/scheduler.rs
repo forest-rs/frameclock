@@ -1029,8 +1029,12 @@ impl Scheduler {
             f64_ticks_to_u64(self.wake_lateness_ema.get() * self.config.safety_multiplier);
     }
 
+    pub(crate) fn has_build_history(&self) -> bool {
+        self.build_cost_ema.initialized()
+    }
+
     fn build_cost_estimate(&self) -> Duration {
-        if !self.build_cost_ema.initialized() {
+        if !self.has_build_history() {
             return Duration::ZERO;
         }
 
