@@ -1289,7 +1289,6 @@ impl FrameDriver {
         let now = frame.tick.now;
         let next = self.next_slot(current, frame);
         let plan = &mut frame.plan;
-        let interval = plan.frame_interval;
         if current.at_tick {
             // The host may already have spent one or more callbacks building.
             // Count those ticks toward a slower cadence instead of waiting twice.
@@ -1302,9 +1301,12 @@ impl FrameDriver {
             // whole first interval without changing the deadline.
             plan.frame_start = now;
         } else if let Some(slot) = next {
+            // Preserve the scheduler's work budget, including any useful
+            // lookahead, independently of when the redraw was offered.
+            let budget = plan.commit_deadline.saturating_duration_since(now);
             plan.frame_start = slot.max(now);
-            plan.sample_time = plan.frame_start + interval;
-            plan.commit_deadline = plan.sample_time;
+            plan.commit_deadline = plan.frame_start + budget;
+            plan.sample_time = plan.commit_deadline;
         }
     }
 

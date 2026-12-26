@@ -64,7 +64,8 @@ pub struct SchedulerConfig {
     ///
     /// A value of 1 means no extra whole-frame lookahead. Higher values shift
     /// non-input plans further into the future by whole selected frame
-    /// intervals.
+    /// intervals. On pacing-only timers, adaptive increases beyond this
+    /// depth extend the deadline only as far as the work margin needs.
     pub initial_depth: u8,
     /// Minimum pipeline depth.
     pub min_depth: u8,
@@ -539,7 +540,9 @@ fn f64_ticks_to_u64(ticks: f64) -> u64 {
 /// [`SchedulerConfig::min_depth`] and [`SchedulerConfig::max_depth`]. A depth
 /// of 1 means no extra whole-frame lookahead (lowest latency, highest risk of
 /// missing deadlines). A depth of 3 means animation/background plans target
-/// two selected intervals beyond the next eligible present slot. One-shot
+/// up to two selected intervals beyond the next eligible present slot.
+/// Pacing-only timers can use a fraction of an extra interval when
+/// adaptive depth exceeds the configured initial depth. One-shot
 /// input and continuous input remain latency-first and are not shifted by
 /// pipeline depth.
 ///
@@ -701,13 +704,34 @@ impl Scheduler {
         } else {
             Duration::ZERO
         };
-        let schedule_delta = if hints.has_hard_deadline() {
-            frame_interval.saturating_sub(source_interval)
-        } else {
-            self.schedule_delta(demand, frame_interval, source_interval)
-        }
-        .saturating_add(held_back);
         let presentation_timing = hints.presentation_timing();
+        let cadence_delta = frame_interval
+            .saturating_sub(source_interval)
+            .saturating_add(held_back);
+        let depth = if hints.has_hard_deadline() {
+            Duration::ZERO
+        } else {
+            self.depth_lookahead_delta(demand, frame_interval)
+        };
+        // On a timer without a display target, pushing both the start and
+        // the deadline later buys no time. Only extend the soft deadline
+        // to cover the part of the build margin that would not fit.
+        let lookahead = if presentation_timing == PresentationTiming::PacingOnly
+            && !hints.starts_at_tick()
+            && matches!(
+                self.config.degradation_policy,
+                DegradationPolicy::Adaptive { .. }
+            ) {
+            let budget = hints
+                .latest_commit()
+                .saturating_duration_since(tick.now)
+                .saturating_add(cadence_delta);
+            let floor = frame_interval.saturating_mul(u64::from(self.config.initial_depth - 1));
+            depth.min(self.frame_start_margin().saturating_sub(budget).max(floor))
+        } else {
+            depth
+        };
+        let schedule_delta = cadence_delta.saturating_add(lookahead);
         let platform_present = if presentation_timing.has_target_present() {
             hints
                 .desired_present()
@@ -742,7 +766,12 @@ impl Scheduler {
             // one depth shallower too.
             self.note_fit();
         } else {
-            self.note_shallower_fit(tick.now, commit_deadline, demand, frame_interval);
+            // Test the capacity of the next shallower depth before capping
+            // lookahead, or a fully fitting timer could never recover.
+            let capacity = base_commit_deadline
+                .checked_add(cadence_delta.saturating_add(depth))
+                .unwrap_or(base_commit_deadline);
+            self.note_shallower_fit(tick.now, capacity, demand, frame_interval);
         }
 
         let (target_present, sample_time) = match presentation_timing {
@@ -806,17 +835,6 @@ impl Scheduler {
                 .min(MAX_LATENCY_INTERVALS)
                 .saturating_mul(interval),
         )
-    }
-
-    fn schedule_delta(
-        &self,
-        demand: FrameDemand,
-        frame_interval: Duration,
-        source_interval: Duration,
-    ) -> Duration {
-        let cadence_delta = frame_interval.saturating_sub(source_interval);
-        let depth_delta = self.depth_lookahead_delta(demand, frame_interval);
-        cadence_delta.saturating_add(depth_delta)
     }
 
     fn depth_lookahead_delta(&self, demand: FrameDemand, frame_interval: Duration) -> Duration {
@@ -2461,6 +2479,29 @@ mod tests {
         assert_eq!(plan.target_present, Some(HostTime(16_000_000)));
         assert_eq!(plan.commit_deadline, HostTime(15_000_000));
         assert_eq!(plan.frame_start, HostTime(3_000_000));
+    }
+
+    #[test]
+    fn adaptive_timer_lookahead_only_covers_missing_build_time() {
+        let mut config = SchedulerConfig::pacing_only(Timebase::NANOS);
+        config.minimum_frame_start_margin = Duration(20);
+        let mut scheduler = Scheduler::new(config);
+        scheduler.set_depth(2);
+        let op = FrameOpportunity::pacing_only(HostTime(0), Duration(100), OutputId(0));
+        for (margin, start, deadline) in [(20, 80, 100), (140, 0, 140), (260, 0, 200)] {
+            scheduler.safety_margin_ticks = margin;
+            let plan = scheduler.plan(op, FrameDemand::ANIMATION, 0);
+            assert_eq!(plan.frame_start, HostTime(start));
+            assert_eq!(plan.commit_deadline, HostTime(deadline));
+            assert_eq!(plan.sample_time, plan.commit_deadline);
+            assert_eq!(plan.target_present, None);
+        }
+        config.initial_depth = 2;
+        let plan = Scheduler::new(config).plan(op, FrameDemand::ANIMATION, 0);
+        assert_eq!(plan.commit_deadline, HostTime(200));
+        config.degradation_policy = DegradationPolicy::Fixed;
+        let plan = Scheduler::new(config).plan(op, FrameDemand::ANIMATION, 0);
+        assert_eq!(plan.commit_deadline, HostTime(200));
     }
 
     #[test]
