@@ -103,9 +103,8 @@ refresh constraints. It should come from the backend/platform facts for the
 same output or surface as the `FrameTick`; refresh it when a window moves
 between displays or the platform reports a changed display mode.
 
-Use `FramePlan::frame_start` to arm an event-loop wake or request redraw when
-the start time is already due. Use `FramePlan::sample_time` for animation and
-simulation sampling. Use `FramePlan::target_present` only when code
+Use `FramePlan::sample_time` for animation and simulation sampling.
+Use `FramePlan::target_present` only when code
 specifically needs the predicted display time. For a timed presentation API
 that accepts an earliest display time, pass `FramePlan::requested_present()`.
 That leaves the learned latency out of the request so the scheduler can
@@ -125,10 +124,24 @@ diagnostics and adapter policy that needs to match frameclock's demand order.
 demand and a future frame-start plan between event-loop turns. It owns pending
 demand, stronger-demand preemption, queued `PlannedFrame`s, feedback
 observation, and `FrameTimingSummary` construction. Hosts still own timers,
-redraw requests, renderer submission, and native presentation resources. Use
-`FrameDriver::next_frame_start` as one wake source to merge with app timers.
-After submitting or discarding an `ActiveFrame`, hosts should request another
-redraw when `FrameDriver::has_pending_demand()` is still true.
+redraw requests, renderer submission, and native presentation resources.
+
+### When should the event loop wake?
+
+For a redraw-driven host, read `driver.next_frame_wake()` once before sleeping.
+The [winit example](https://github.com/forest-rs/frameclock/blob/main/examples/winit_paced_redraw/src/main.rs) does this in
+`about_to_wait`.
+
+| Driver result | Host action |
+| --- | --- |
+| `Some(FrameWait::NextTick)` | Request a redraw or the next callback. |
+| `Some(FrameWait::Until(start))` | Merge the start with app timers. When due, request a redraw without adding demand. |
+| `None` | No frame work needs a wake. Keep app timers and feedback processing independent. |
+
+For example, background work retained behind a timed animation can wait for
+the animation to start. Input can preempt that plan and change the wake to
+`NextTick`. If a platform delivers presentation feedback on callbacks, keep
+those callbacks running while `driver.needs_tick()` is true.
 
 `FrameDriver` also owns the retained content-frame counter. It advances that
 counter only when a planned frame becomes ready or expires, so queued plans
@@ -146,7 +159,7 @@ assemble summary events by hand.
 
 The root module re-exports the common retained-host integration surface:
 
-- `FrameDriver`, `FrameOpportunity`, `ActiveFrame`, `FrameBegin`, and
+- `FrameDriver`, `FrameOpportunity`, `ActiveFrame`, `FrameBegin`, `FrameWait`, and
   `FrameSubmission`
 - `FrameDemand`
 - `SchedulerConfig`
@@ -347,6 +360,9 @@ pacing-only timing.
 
 Applications following earlier Git revisions need these updates.
 
+- Redraw hosts can replace checks of `has_pending_demand()` and
+  `next_frame_start()` with [`next_frame_wake()`](#when-should-the-event-loop-wake).
+  The existing methods remain available for inspecting demand and plans.
 - Start from a `SchedulerConfig` preset to pick up `cadence_hold` and
   `queue_drain_after`. Custom `DegradationPolicy::Adaptive` values need
   `miss_window` (30 by default). Read `SchedulerState::recent_misses` in

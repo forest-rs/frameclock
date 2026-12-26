@@ -13,10 +13,8 @@
 //! surface acquisition, command submission, and platform or swapchain timing
 //! feedback. The `frameclock` calls should stay in the same places.
 //!
-//! The example also uses `understory_timing` to keep the host wake queue
-//! separate from the per-surface frame scheduler. `frameclock` contributes the
-//! frame-start wake for this surface; the host merges that wake with its other
-//! timers.
+//! The driver retains the frame wake. At the end of each event-loop turn,
+//! the host can merge it with any application timers before sleeping.
 
 use std::time::Duration as StdDuration;
 
@@ -25,10 +23,9 @@ use frameclock::{
     Duration, FrameBeginResult, FrameDemand, FrameDriver, FrameOpportunity, FrameSubmission,
     FrameWait, HostTime, OutputId, SchedulerConfig,
 };
-use understory_timing::{TimerId, TimerInstant, TimerQueue};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
-use winit::event::{StartCause, WindowEvent};
+use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -45,14 +42,7 @@ struct WindowState {
     window: Window,
     model: DemoModel,
     renderer: SyntheticRenderer,
-    surface_clock: SurfaceFrameClock,
-    timers: TimerQueue<Wake>,
-    frame_start_wake: Option<TimerId>,
-}
-
-struct SurfaceFrameClock {
     driver: FrameDriver,
-    output: OutputId,
 }
 
 struct DemoModel {
@@ -61,14 +51,6 @@ struct DemoModel {
 }
 
 struct SyntheticRenderer;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Wake {
-    // App timers, animation pulses, and delayed UI work would be additional
-    // variants in the same queue. The frame-start wake is only a host wake; it
-    // does not create new app-visible frame demand.
-    FrameStart(OutputId),
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WorkMode {
@@ -120,66 +102,12 @@ impl App {
 }
 
 impl WindowState {
-    fn new(window: Window, output: OutputId) -> Self {
+    fn new(window: Window) -> Self {
         Self {
             window,
             model: DemoModel::new(),
             renderer: SyntheticRenderer,
-            surface_clock: SurfaceFrameClock::new(output),
-            timers: TimerQueue::new(),
-            frame_start_wake: None,
-        }
-    }
-
-    /// Adds app-visible demand and asks winit to deliver `RedrawRequested`.
-    fn request_frame(&mut self, demand: FrameDemand) {
-        self.surface_clock.driver.request(demand);
-        self.window.request_redraw();
-    }
-
-    fn drain_timers(&mut self, now: HostTime) {
-        while let Some(timer) = self.timers.pop_expired(now.ticks()) {
-            let id = timer.id();
-            match *timer.target() {
-                Wake::FrameStart(output) => {
-                    if output == self.surface_clock.output && self.frame_start_wake == Some(id) {
-                        self.frame_start_wake = None;
-                        // A frame-start wake means a previously planned frame
-                        // is due. It wakes winit without adding new app
-                        // demand.
-                        self.window.request_redraw();
-                    }
-                }
-            }
-        }
-    }
-
-    fn cancel_frame_start_wake(&mut self) {
-        if let Some(id) = self.frame_start_wake.take() {
-            self.timers.cancel(id);
-        }
-    }
-
-    fn schedule_frame_start(&mut self, frame_start: HostTime) {
-        self.cancel_frame_start_wake();
-
-        self.frame_start_wake = Some(self.timers.schedule_once_at(
-            Wake::FrameStart(self.surface_clock.output),
-            frame_start.ticks(),
-        ));
-    }
-
-    fn arm_next_wake(&self, started_at: Instant, event_loop: &ActiveEventLoop) {
-        match self.timers.next_deadline() {
-            Some(deadline) => {
-                let wake_instant = instant_for(started_at, deadline);
-                if wake_instant <= Instant::now() {
-                    event_loop.set_control_flow(ControlFlow::Poll);
-                } else {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(wake_instant));
-                }
-            }
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            driver: FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS)),
         }
     }
 
@@ -187,81 +115,43 @@ impl WindowState {
         // Plain winit does not expose a future present timestamp here, so this
         // example uses a pacing-only opportunity with a conservative "submit
         // by around the next refresh" boundary.
-        let opportunity =
-            FrameOpportunity::pacing_only(now, REFRESH_INTERVAL, self.surface_clock.output);
-        self.surface_clock.driver.begin_frame(opportunity).result
+        let opportunity = FrameOpportunity::pacing_only(now, REFRESH_INTERVAL, OutputId(0));
+        self.driver.begin_frame(opportunity).result
     }
 
     /// Draws the frame for a new window size now, outside pacing.
     fn draw_synchronous(&mut self, started_at: Instant) {
         let now = host_time(started_at);
-        // It takes the place of any queued frame, so that frame's wake is
-        // no longer due.
-        self.cancel_frame_start_wake();
-        let frame = self.surface_clock.driver.begin_synchronous_frame(now);
+        // This consumes any queued frame, including its wake.
+        let frame = self.driver.begin_synchronous_frame(now);
         let plan = frame.plan();
         let work_mode = WorkMode::LatencySensitive;
         self.model.update_for_frame(plan.sample_time, work_mode);
         let submission = self.renderer.render(work_mode, now);
         // The driver learns nothing from it, so a resize leaves the pacing of
         // later frames as it was.
-        let summary = self
-            .surface_clock
-            .driver
-            .submit_frame(frame, submission)
-            .summary;
+        let summary = self.driver.submit_frame(frame, submission).summary;
         debug_assert!(
             summary.is_some_and(|summary| summary.synchronous),
             "a pacing-only submission resolves at once, as synchronous"
         );
         if self.model.animation_active {
-            self.request_frame(FrameDemand::ANIMATION);
+            self.driver.request(FrameDemand::ANIMATION);
         }
     }
 
-    fn redraw(&mut self, started_at: Instant, event_loop: &ActiveEventLoop) {
-        // Frameclock uses an explicit monotonic host timeline. A real app would
-        // usually centralize this conversion so renderer and platform feedback
-        // report times on the same clock.
+    fn redraw(&mut self, started_at: Instant) {
         let now = host_time(started_at);
-
-        // RedrawRequested is winit's signal that the app may build or plan a
-        // frame. The driver owns pending demand and queued frame plans. If the
-        // selected frame start is still in the future, the host mirrors the
-        // returned wake time into its timer queue and sleeps.
         let frame = match self.begin_frame(now) {
             FrameBeginResult::Ready(frame) => frame,
-            FrameBeginResult::Wait(FrameWait::Until(frame_start)) => {
-                self.schedule_frame_start(frame_start);
-                self.arm_next_wake(started_at, event_loop);
-                return;
-            }
-            // These hints start frames when planned, so no frame waits for a
-            // tick.
-            FrameBeginResult::Wait(FrameWait::NextTick) => return,
             FrameBeginResult::Expired(summary) => {
-                self.cancel_frame_start_wake();
-                // The host woke after the queued plan's commit deadline. Do
-                // not render against that stale plan; count it as a dropped
-                // content frame and ask for fresh demand if the work still
-                // matters.
-                let retry_demand = summary.demand;
-                if !retry_demand.is_empty() {
-                    self.request_frame(retry_demand);
-                } else if self.surface_clock.driver.has_pending_demand() {
-                    self.window.request_redraw();
-                }
-                self.arm_next_wake(started_at, event_loop);
+                // Retry the dropped work on a fresh opportunity.
+                self.driver.request(summary.demand);
                 return;
             }
-            FrameBeginResult::Idle => {
-                self.cancel_frame_start_wake();
-                self.arm_next_wake(started_at, event_loop);
-                return;
-            }
+            FrameBeginResult::Idle | FrameBeginResult::Wait(_) => return,
         };
         let plan = frame.plan();
-        self.cancel_frame_start_wake();
 
         // Update application state and models here. Time-varying content samples
         // `plan.sample_time`, not wall-clock "now", so CPU work targets the
@@ -281,7 +171,6 @@ impl WindowState {
         // Submitting through the driver feeds scheduler feedback internally and
         // returns the frameclock-owned timing summary a devtools view would use.
         let summary = self
-            .surface_clock
             .driver
             .submit_frame(frame, submission)
             .summary
@@ -307,52 +196,8 @@ impl WindowState {
             );
         }
 
-        // If lower-priority demand was retained behind the queued frame we
-        // just consumed, wake winit again so the driver can plan it on a fresh
-        // turn. The host does not inspect or rank those demand bits itself.
-        let driver_needs_redraw = self.surface_clock.driver.has_pending_demand();
-
-        let mut next_demand = FrameDemand::NONE;
         if self.model.animation_active {
-            next_demand.insert(FrameDemand::ANIMATION);
-        }
-
-        if next_demand.is_empty() {
-            if driver_needs_redraw {
-                self.window.request_redraw();
-            }
-            self.arm_next_wake(started_at, event_loop);
-            return;
-        }
-
-        // Ask for another redraw so the driver can turn this new demand into a
-        // queued plan. If that plan starts in the future, the next redraw will
-        // only arm the host timer; it will not do app or render work early.
-        self.request_frame(next_demand);
-        self.arm_next_wake(started_at, event_loop);
-    }
-}
-
-fn instant_for(started_at: Instant, deadline: TimerInstant) -> Instant {
-    started_at + StdDuration::from_nanos(deadline)
-}
-
-impl SurfaceFrameClock {
-    fn new(output: OutputId) -> Self {
-        let mut config = SchedulerConfig::pacing_only(Timebase::NANOS);
-        config.initial_depth = 1;
-
-        Self {
-            // Winit alone does not give us predicted presentation timestamps, so
-            // this example uses pacing-only scheduling. Platform backends can
-            // switch to predictive ticks when they have stronger display timing.
-            //
-            // Start this example at depth 1: without misses or pacing overruns,
-            // there is no evidence that the app should add latency. The adaptive
-            // policy can still raise depth if repeated overruns show that this is
-            // too aggressive.
-            driver: FrameDriver::new(config),
-            output,
+            self.driver.request(FrameDemand::ANIMATION);
         }
     }
 }
@@ -395,14 +240,22 @@ impl SyntheticRenderer {
 }
 
 impl ApplicationHandler for App {
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
-        // Winit wakes for many reasons. Drain due timers on every pass so app
-        // timers, animation pulses, and frame-start wakes share one deadline
-        // queue.
-        if let Some(window) = &mut self.window {
-            window.drain_timers(host_time(self.started_at));
-            window.arm_next_wake(self.started_at, event_loop);
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = &self.window else { return };
+        // Read the current decision once, after input, redraws and resize.
+        // A due timer only requests a redraw. It creates no new demand.
+        if let Some(wake) = state.driver.next_frame_wake() {
+            if let FrameWait::Until(start) = wake {
+                let deadline = self.started_at + StdDuration::from_nanos(start.ticks());
+                if deadline > Instant::now() {
+                    // A host with UI timers would use the earliest deadline.
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                    return;
+                }
+            }
+            state.window.request_redraw();
         }
+        event_loop.set_control_flow(ControlFlow::Wait);
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -413,11 +266,11 @@ impl ApplicationHandler for App {
         let window = event_loop
             .create_window(WindowAttributes::default().with_title("Frameclock + winit"))
             .expect("failed to create window");
-        let mut window = WindowState::new(window, OutputId(0));
+        let mut window = WindowState::new(window);
 
         // Kick the first animation frame. After that, animation demand keeps
         // scheduling frames until the demo animation marks itself inactive.
-        window.request_frame(FrameDemand::ANIMATION);
+        window.driver.request(FrameDemand::ANIMATION);
         self.window = Some(window);
     }
 
@@ -450,7 +303,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 if let Some(window) = &mut self.window {
-                    window.redraw(self.started_at, event_loop);
+                    window.redraw(self.started_at);
                 }
             }
             _ => {}
