@@ -91,7 +91,7 @@ pub struct SchedulerConfig {
     /// How long a slower cadence is kept before the scheduler speeds frames
     /// back up, in host ticks.
     ///
-    /// The cadence speeds up only once the learned build cost fits the
+    /// Normally the cadence speeds up once the learned build cost fits the
     /// faster interval with a sixteenth of a refresh to spare and the
     /// slower one has been held this long. Animation and background frames,
     /// planned with slack to spare, slow down only once the work needs a
@@ -99,6 +99,10 @@ pub struct SchedulerConfig {
     /// none, slow down as soon as it does. A build cost near a boundary
     /// would otherwise switch the cadence back and forth, and each switch is
     /// itself a hitch.
+    ///
+    /// Fixed-rate pacing-only animation can also return to full rate after
+    /// the hold if eight consecutive builds and the estimate all fit with
+    /// the usual quarter-refresh animation reserve.
     pub cadence_hold: Duration,
     /// How many frames in a row must be shown more than half a refresh
     /// later than the lowest latency seen before the scheduler holds the
@@ -352,6 +356,8 @@ struct HeldCadence {
     /// When it slowed down to this cadence, or `None` for a cadence chosen
     /// afresh or sped up to, which nothing holds.
     slowed_at: Option<HostTime>,
+    /// Consecutive observed builds that fit one refresh with animation slack.
+    full_rate_fits: u8,
 }
 
 impl HeldCadence {
@@ -689,6 +695,7 @@ impl Scheduler {
             opportunity.display_timing,
             source_interval,
             build_cost,
+            hints.presentation_timing(),
         );
         // A hard deadline belongs to a resource that pipeline depth cannot
         // give more time. Cadence can defer frame work, but a selected native
@@ -903,6 +910,7 @@ impl Scheduler {
         display: DisplayTiming,
         source_interval: Duration,
         build_cost: Duration,
+        timing: PresentationTiming,
     ) -> Duration {
         // The fastest cadence on offer. A fixed display refreshes at the
         // tick's interval. A variable one ticks at whatever interval it last
@@ -950,9 +958,21 @@ impl Scheduler {
             self.hold_cadence(policy, fastest, slower, Some(now));
             return slower;
         }
-        let faster = display
-            .choose_interval(needed.saturating_add(band))
-            .max(fastest);
+        // A costly first build can strand steady animation inside the
+        // hysteresis band. Require repeated measured fits as well as the
+        // estimate before relaxing the extra speedup margin.
+        let faster = if policy == FrameDemandClass::Animation
+            && timing == PresentationTiming::PacingOnly
+            && !display.is_variable()
+            && wanted == fastest
+            && held.full_rate_fits >= 8
+        {
+            fastest
+        } else {
+            display
+                .choose_interval(needed.saturating_add(band))
+                .max(fastest)
+        };
         let held_long_enough = held.slowed_at.is_none_or(|slowed_at| {
             now.saturating_duration_since(slowed_at) >= self.config.cadence_hold
         });
@@ -975,6 +995,7 @@ impl Scheduler {
             fastest,
             interval,
             slowed_at,
+            full_rate_fits: 0,
         });
     }
 
@@ -1051,6 +1072,17 @@ impl Scheduler {
         // say what its submission cost beyond the host's own work.
         let build_ticks = feedback.build_cost().ticks();
         self.build_cost_ema.update(build_ticks as f64);
+        if let Some(held) = &mut self.cadence
+            && held.class == FrameDemandClass::Animation
+            && held.interval > held.fastest
+        {
+            let budget = held.fastest.saturating_sub(held.fastest.div_u64(4));
+            held.full_rate_fits = if build_ticks <= budget.ticks() {
+                held.full_rate_fits.saturating_add(1)
+            } else {
+                0
+            };
+        }
 
         // Update safety margin.
         self.safety_margin_ticks =
@@ -1886,6 +1918,30 @@ mod tests {
                 "frame {frame}"
             );
         }
+    }
+
+    #[test]
+    fn steady_animation_recovers_from_a_costly_first_build_inside_the_band() {
+        let mut sched = Scheduler::new(SchedulerConfig::pacing_only(Timebase::NANOS));
+        let refresh = Duration(8_333_333);
+        let mut plan = |now, build| {
+            observe_build(&mut sched, build);
+            let op = FrameOpportunity::pacing_only(HostTime(now), refresh, OutputId(0));
+            sched.plan(op, FrameDemand::ANIMATION, 0).frame_interval
+        };
+        let slow = refresh.saturating_mul(2);
+        assert_eq!(plan(0, 6_900_000), slow);
+        // A noisy boundary must not toggle the rate, even after a long run.
+        for i in 1..=60 {
+            let cost = if i % 2 == 0 { 6_300_000 } else { 6_000_000 };
+            assert_eq!(plan(i * slow.0, cost), slow);
+        }
+        // At 6.15 ms the work fits with the animation reserve, but never
+        // with an additional sixteenth of a refresh.
+        for i in 61..68 {
+            assert_eq!(plan(i * slow.0, 6_150_000), slow);
+        }
+        assert_eq!(plan(68 * slow.0, 6_150_000), refresh);
     }
 
     #[test]
