@@ -8,7 +8,7 @@
 //! platform event loops, app timers, redraw requests, renderer submission, or
 //! surface lifecycle.
 
-use crate::demand::FrameDemand;
+use crate::demand::{FrameDemand, FrameDemandClass};
 use crate::diagnostics::{
     FrameBuildEvent, FrameDropEvent, FrameDropReason, FramePlanEvent, FrameTickEvent,
     FrameTimingSummary, FrameTimingSummaryBuilder, PresentFeedbackEvent, SchedulerStateEvent,
@@ -499,6 +499,68 @@ pub struct FrameDriver {
     next_frame_index: u64,
     /// The latest opportunity offered, for a synchronous frame's timing.
     last_opportunity: Option<FrameOpportunity>,
+    cadence: Option<RedrawCadence>,
+}
+
+/// The last submitted slot. An early redraw, cancelled wait or discarded
+/// build must not advance the clock.
+#[derive(Clone, Copy, Debug)]
+struct RedrawCadence {
+    slot: HostTime,
+    period: Duration,
+    output: OutputId,
+    class: FrameDemandClass,
+    at_tick: bool,
+}
+
+impl RedrawCadence {
+    fn for_frame(frame: &PlannedFrame) -> Option<Self> {
+        let period = frame.tick.refresh_interval?;
+        let class = frame.plan.demand.dominant_class();
+        if period.is_zero()
+            || frame.plan.synchronous
+            || frame.hints.has_hard_deadline()
+            || frame.plan.presentation_timing != crate::timing::PresentationTiming::PacingOnly
+            || frame.hints.latest_commit() != frame.tick.now + period
+            || matches!(class, FrameDemandClass::Input | FrameDemandClass::None)
+        {
+            return None;
+        }
+        Some(Self {
+            slot: frame.plan.frame_start,
+            period,
+            output: frame.plan.output,
+            class,
+            at_tick: frame.plan.starts_at_tick,
+        })
+    }
+
+    fn next(self, current: Self, interval: Duration, now: HostTime) -> Option<HostTime> {
+        if self.period != current.period
+            || self.output != current.output
+            || self.class != current.class
+            || self.at_tick != current.at_tick
+            || interval.is_zero()
+            || now < self.slot
+        {
+            return None;
+        }
+        // If the host missed a slot by more than half an interval, skip
+        // it. After a longer idle gap start afresh from the new opportunity.
+        let elapsed = now.saturating_duration_since(self.slot);
+        if self.at_tick {
+            return self.slot.checked_add(interval);
+        }
+        if elapsed >= interval.saturating_mul(2) {
+            return None;
+        }
+        let skip = elapsed > interval.saturating_add(interval.div_u64(2));
+        self.slot.checked_add(if skip {
+            interval.saturating_mul(2)
+        } else {
+            interval
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -555,6 +617,7 @@ impl FrameDriver {
             reported: [None; REPORTED_FRAME_CAPACITY],
             next_frame_index: 0,
             last_opportunity: None,
+            cadence: None,
         }
     }
 
@@ -853,6 +916,16 @@ impl FrameDriver {
         frame: ActiveFrame,
         submission: FrameSubmission,
     ) -> FrameSubmitResult {
+        self.cadence = self.redraw_cadence(&frame.planned).map(|mut current| {
+            // A callback carries its own phase. Timer dispatch can be late,
+            // so advance from the nominal slot, never from the dispatch.
+            if current.at_tick {
+                current.slot = frame.build_start;
+            } else if let Some(slot) = self.next_slot(current, &frame.planned) {
+                current.slot = slot;
+            }
+            current
+        });
         let held = DeferredFrameFeedback::new(frame, submission);
         match submission.presentation {
             PresentationObservation::Deferred => {
@@ -1112,6 +1185,19 @@ impl FrameDriver {
 
     fn take_next(&mut self, opportunity: FrameOpportunity) -> DriverBeginResult {
         let tick = opportunity.tick;
+        // A timer armed on another display can otherwise deliver its old
+        // output and deadline on the new one. Replan without consuming an id.
+        if let Some(frame) = self.pending_frame
+            && self.scheduler.config().pace_redraws
+            && !frame.plan.starts_at_tick
+            && RedrawCadence::for_frame(&frame).is_some()
+            && (frame.tick.output != tick.output
+                || frame.tick.refresh_interval != tick.refresh_interval)
+        {
+            self.pending_frame = None;
+            self.pending_demand.insert(frame.plan.demand);
+            self.cadence = None;
+        }
         if let Some(frame) = self.pending_frame.as_mut()
             && tick.now >= frame.plan.frame_start
         {
@@ -1162,12 +1248,13 @@ impl FrameDriver {
         let plan = self
             .scheduler
             .plan(opportunity, demand, self.next_frame_index);
-        let frame = PlannedFrame::new(
+        let mut frame = PlannedFrame::new(
             tick,
             plan,
             opportunity.hints,
             self.scheduler.safety_margin_ticks(),
         );
+        self.pace_redraw(&mut frame);
         if tick.now < frame.plan.frame_start {
             self.pending_frame = Some(frame);
             DriverBeginResult::Wait(frame.wait())
@@ -1177,6 +1264,47 @@ impl FrameDriver {
         } else {
             let frame = self.consume_frame_index(frame);
             DriverBeginResult::Ready(frame)
+        }
+    }
+
+    fn redraw_cadence(&self, frame: &PlannedFrame) -> Option<RedrawCadence> {
+        if !self.scheduler.config().pace_redraws
+            || self.last_opportunity?.display_timing.is_variable()
+            || !frame.plan.held_back.is_zero()
+        {
+            return None;
+        }
+        RedrawCadence::for_frame(frame)
+    }
+
+    fn next_slot(&self, current: RedrawCadence, frame: &PlannedFrame) -> Option<HostTime> {
+        self.cadence?
+            .next(current, frame.plan.frame_interval, frame.tick.now)
+    }
+
+    fn pace_redraw(&self, frame: &mut PlannedFrame) {
+        let Some(current) = self.redraw_cadence(frame) else {
+            return;
+        };
+        let now = frame.tick.now;
+        let next = self.next_slot(current, frame);
+        let plan = &mut frame.plan;
+        let interval = plan.frame_interval;
+        if current.at_tick {
+            // The host may already have spent one or more callbacks building.
+            // Count those ticks toward a slower cadence instead of waiting twice.
+            if let Some(slot) = next {
+                let start = slot - current.period.div_u64(2);
+                plan.frame_start = start.max(now);
+            }
+        } else if plan.frame_index == 0 && current.class != FrameDemandClass::Background {
+            // No build history yet. Give layout and pipeline setup the
+            // whole first interval without changing the deadline.
+            plan.frame_start = now;
+        } else if let Some(slot) = next {
+            plan.frame_start = slot.max(now);
+            plan.sample_time = plan.frame_start + interval;
+            plan.commit_deadline = plan.sample_time;
         }
     }
 
@@ -1307,6 +1435,95 @@ mod tests {
     }
 
     #[test]
+    fn redraws_keep_phase_across_late_timers_and_do_not_delay_input() {
+        let mut driver = FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS));
+        let step = Duration(10_000_000);
+        let op = |now| FrameOpportunity::pacing_only(HostTime(now), step, OutputId(0));
+        driver.request(FrameDemand::ANIMATION);
+        let FrameBeginResult::Ready(first) = driver.begin_frame(op(0)).result else {
+            panic!("the first build needs the whole interval");
+        };
+        assert_eq!(first.plan().commit_deadline, HostTime(step.0));
+        assert_eq!(first.plan().target_present, None);
+        let _ = driver.submit_frame(first, FrameSubmission::new(HostTime(1_000_000), None));
+        let mut now = 1_000_000;
+        for i in 1..=10 {
+            driver.request(FrameDemand::ANIMATION);
+            let start = HostTime(i * step.0);
+            assert!(matches!(driver.begin_frame(op(now)).result,
+                FrameBeginResult::Wait(FrameWait::Until(t)) if t == start));
+            let FrameBeginResult::Ready(frame) =
+                driver.begin_pending_frame(start + Duration(250_000))
+            else {
+                panic!("a late wake inside the slot should start the frame");
+            };
+            assert_eq!(frame.sample_time(), start + step);
+            now = start.0 + 1_000_000;
+            let _ = driver.submit_frame(frame, FrameSubmission::new(HostTime(now), None));
+        }
+        driver.request(FrameDemand::ANIMATION);
+        assert!(matches!(
+            driver.begin_frame(op(now)).result,
+            FrameBeginResult::Wait(_)
+        ));
+        driver.request(FrameDemand::INPUT);
+        let FrameBeginResult::Ready(frame) = driver.begin_frame(op(now)).result else {
+            panic!("input preempts a paced wake");
+        };
+        assert_eq!(frame.build_start(), HostTime(now));
+        let _ = driver.discard_frame(frame);
+        assert_eq!(driver.next_frame_wake(), None);
+    }
+
+    #[test]
+    fn a_monitor_change_replans_the_timer_without_losing_work() {
+        let mut driver = FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS));
+        let old = FrameOpportunity::pacing_only(HostTime(0), Duration(16_000_000), OutputId(0));
+        driver.request(FrameDemand::ANIMATION);
+        let FrameBeginResult::Ready(first) = driver.begin_frame(old).result else {
+            panic!("expected a first paint");
+        };
+        let _ = driver.submit_frame(first, FrameSubmission::new(HostTime(1), None));
+        driver.request(FrameDemand::ANIMATION);
+        assert!(matches!(
+            driver.begin_frame(old).result,
+            FrameBeginResult::Wait(_)
+        ));
+        let new = FrameOpportunity::pacing_only(HostTime(2), Duration(8_000_000), OutputId(1));
+        let FrameBeginResult::Wait(FrameWait::Until(start)) = driver.begin_frame(new).result else {
+            panic!("expected a timer on the new output");
+        };
+        assert!(start < HostTime(8_000_002));
+        let FrameBeginResult::Ready(frame) = driver.begin_pending_frame(start) else {
+            panic!("expected the replanned frame");
+        };
+        assert_eq!(frame.plan().output, OutputId(1));
+        assert_eq!(frame.plan().frame_index, 1);
+        assert_eq!(frame.plan().demand, FrameDemand::ANIMATION);
+    }
+
+    #[test]
+    fn portable_pacing_is_optional_and_keeps_custom_deadlines() {
+        let mut config = SchedulerConfig::pacing_only(Timebase::NANOS);
+        let mut op = FrameOpportunity::pacing_only(HostTime(0), Duration(10_000_000), OutputId(0));
+        op.hints = PresentHints::pacing_only(HostTime(4_000_000));
+        let mut driver = FrameDriver::new(config);
+        driver.request(FrameDemand::ANIMATION);
+        assert!(matches!(
+            driver.begin_frame(op).result,
+            FrameBeginResult::Wait(FrameWait::Until(HostTime(3_000_000)))
+        ));
+        config.pace_redraws = false;
+        let mut driver = FrameDriver::new(config);
+        driver.request(FrameDemand::ANIMATION);
+        op.hints = PresentHints::pacing_only(HostTime(10_000_000));
+        assert!(matches!(
+            driver.begin_frame(op).result,
+            FrameBeginResult::Wait(FrameWait::Until(HostTime(9_000_000)))
+        ));
+    }
+
+    #[test]
     fn pacing_only_animation_recovers_after_a_burst() {
         const REFRESH: Duration = Duration(16_666_667);
         const MS: Duration = Duration(1_000_000);
@@ -1344,7 +1561,7 @@ mod tests {
                 }
                 if i >= 170 {
                     assert_eq!(start.saturating_duration_since(previous), REFRESH);
-                    assert_eq!(plan.commit_deadline, now + REFRESH);
+                    assert_eq!(plan.commit_deadline, start + REFRESH);
                     assert_eq!(plan.pipeline_depth, 1);
                 }
                 previous = start;
