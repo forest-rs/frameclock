@@ -13,5 +13,6 @@ workspace = true
 
 [dependencies]
 frameclock = { workspace = true, features = ["std"] }
+frameclock_winit = { path = "../../frameclock_winit" }
 web-time.workspace = true
 winit = "0.30"

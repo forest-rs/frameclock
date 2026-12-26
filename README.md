@@ -13,6 +13,9 @@ Display-frame scheduling and media timeline mapping for Rust applications.
 | [`frameclock_web`](frameclock_web/) | Browser animation-frame timing |
 | [`frameclock_footfall`](frameclock_footfall/) | Frame timing observations for Footfall |
 
+An unpublished [winit 0.30 adapter](frameclock_winit/) turns a driver's
+wake into a redraw or timer and tracks the current monitor per window.
+
 The core clocks work without `std`. Platform adapters provide timing facts;
 applications own their event loops, rendering, and presentation surfaces.
 
