@@ -18,15 +18,17 @@ then pause one or move it to a different monitor.
 ## Follow one frame
 
 1. In [main.rs](src/main.rs), `View::request` records the reason to draw.
-   `View::wake` reads the driver's decision. The event loop requests due
+   `View::schedule` uses [frameclock_winit](../../frameclock_winit/) to
+   read the driver's decision. The event loop requests due
    redraws and sleeps until the earliest remaining timer across windows.
 2. `View::redraw` offers the monitor's nominal refresh period, falling back
    to 60 Hz when unavailable. A ready frame supplies the animation sample.
    The baseline samples the host clock at build start.
-3. Acquire a texture, [draw](src/renderer.rs), timestamp the queue submission
-   and present. Attach the acquisition span to the submission so that
-   backpressure stays separate from the work estimate. A skipped acquisition
-   discards the active frame and retries the demand after one refresh.
+3. [frameclock_wgpu](../../frameclock_wgpu/) times acquisition. After
+   [drawing](src/renderer.rs), timestamp the queue submission and present.
+   The adapter attaches the wait to the submission. A timeout backs off one
+   refresh, occlusion waits for visibility, an outdated surface gets a new
+   configuration and a lost surface gets a new renderer.
 
 ## Compare host timing
 

@@ -7,7 +7,7 @@ use winit::window::Window;
 pub(super) struct Renderer {
     pub(super) surface: wgpu::Surface<'static>,
     device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(super) queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
@@ -127,9 +127,5 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
-    }
-
-    pub(super) fn present(&self, output: wgpu::SurfaceTexture) {
-        self.queue.present(output);
     }
 }

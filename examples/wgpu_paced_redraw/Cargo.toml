@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 frameclock = { workspace = true, features = ["std"] }
+frameclock_wgpu = { path = "../../frameclock_wgpu" }
+frameclock_winit = { path = "../../frameclock_winit" }
 pollster = "0.4"
 wgpu = { version = "30.0.2", default-features = false, features = [
   "std",

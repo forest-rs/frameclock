@@ -10,11 +10,11 @@ use std::time::{Duration as Span, Instant};
 
 use frameclock::time::Timebase;
 use frameclock::{
-    Duration, FrameBeginResult, FrameDemand, FrameDriver, FrameOpportunity, FrameSubmission,
-    FrameWait, HostTime, OutputId, SchedulerConfig,
+    FrameBeginResult, FrameDemand, FrameDriver, FrameWait, HostTime, SchedulerConfig,
 };
+use frameclock_wgpu::{AcquireError, acquire};
+use frameclock_winit::WindowTiming;
 use renderer::Renderer;
-use wgpu::CurrentSurfaceTexture;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{MouseScrollDelta, WindowEvent};
@@ -67,8 +67,7 @@ struct View {
     scene: Scene,
     driver: Option<FrameDriver>,
     dirty: bool,
-    hidden: bool,
-    retry: Option<Instant>,
+    timing: WindowTiming,
     count: u64,
     start: Instant,
 }
@@ -89,8 +88,7 @@ impl View {
             driver: (!options.baseline)
                 .then(|| FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS))),
             dirty: false,
-            hidden: false,
-            retry: None,
+            timing: WindowTiming::default(),
             count: 0,
             start: Instant::now(),
         };
@@ -110,44 +108,30 @@ impl View {
         }
     }
 
-    fn visible(&self) -> bool {
-        let size = self.window.inner_size();
-        !self.hidden && size.width > 0 && size.height > 0
+    fn schedule(&self, sleep: &mut ControlFlow) {
+        let wait = match &self.driver {
+            Some(driver) => driver.next_frame_wake(),
+            None => self.dirty.then_some(FrameWait::NextTick),
+        };
+        self.timing
+            .redraw(&self.window, self.now(), wait)
+            .apply(&self.window, sleep);
     }
 
-    fn wake(&self) -> Option<Instant> {
-        if !self.visible() {
-            return None;
-        }
-        if let Some(retry) = self.retry {
-            return Some(retry);
-        }
-        let wake = match &self.driver {
-            Some(driver) => driver.next_frame_wake()?,
-            None if self.dirty => FrameWait::NextTick,
-            None => return None,
-        };
-        match wake {
-            FrameWait::Until(t) => Some(self.start + Span::from_nanos(t.ticks())),
-            FrameWait::NextTick => Some(self.start),
+    fn reconfigure(&mut self) {
+        let size = self.window.inner_size();
+        if size.width != 0 && size.height != 0 {
+            self.renderer.resize(size.width, size.height);
         }
     }
 
     fn redraw(&mut self, trace: bool) {
-        if !self.visible() || self.retry.is_some_and(|t| t > Instant::now()) {
-            return;
-        }
-        self.retry = None;
-        let mhz = self
-            .window
-            .current_monitor()
-            .and_then(|m| m.refresh_rate_millihertz())
-            .filter(|rate| *rate > 0)
-            .unwrap_or(60_000);
-        let period = Duration(1_000_000_000_000 / u64::from(mhz));
         let start = self.now();
+        let Some(opportunity) = self.timing.opportunity(&self.window, start) else {
+            return;
+        };
+        let period = opportunity.display_timing.min_interval();
         let frame = if let Some(driver) = &mut self.driver {
-            let opportunity = FrameOpportunity::pacing_only(start, period, OutputId(0));
             match driver.begin_frame(opportunity).result {
                 FrameBeginResult::Ready(frame) => Some(frame),
                 FrameBeginResult::Expired(summary) => {
@@ -171,47 +155,45 @@ impl View {
         while work_start.elapsed() < work {
             std::hint::spin_loop();
         }
-        let requested = self.now();
-        let output = match self.renderer.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(output) | CurrentSurfaceTexture::Suboptimal(output) => {
-                output
-            }
-            CurrentSurfaceTexture::Validation => panic!("surface validation failed"),
-            error => {
+        let image = match acquire(&self.renderer.surface, || self.now()) {
+            Ok(image) => image,
+            Err(error) => {
                 if let (Some(driver), Some(frame)) = (&mut self.driver, frame) {
-                    let demand = frame.plan().demand;
-                    let _ = driver.discard_frame(frame);
-                    driver.request(demand);
+                    let _ = error.discard(driver, frame);
                 } else {
                     self.dirty = true;
                 }
-                if matches!(
-                    error,
-                    CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Outdated
-                ) {
-                    let size = self.window.inner_size();
-                    if size.width > 0 && size.height > 0 {
-                        self.renderer.resize(size.width, size.height);
+                match error {
+                    AcquireError::Validation => panic!("{error}"),
+                    AcquireError::Occluded => {
+                        self.timing.set_occluded(true);
+                        return;
                     }
+                    AcquireError::Lost => {
+                        self.renderer = pollster::block_on(Renderer::new(self.window.clone()));
+                    }
+                    AcquireError::Outdated => self.reconfigure(),
+                    AcquireError::Timeout => {}
                 }
-                // Some hosts skip acquisition before the first visibility event.
-                self.retry = Some(Instant::now() + Span::from_nanos(period.ticks()));
+                self.timing.retry_at(self.now() + period);
                 return;
             }
         };
-        let acquired = self.now();
+        let wait = image.wait;
+        let suboptimal = image.suboptimal;
         self.renderer.draw(
-            &output,
+            &image.output,
             &self.scene,
             Span::from_nanos(sample.ticks()).as_secs_f32(),
         );
         let submitted = self.now();
         self.window.pre_present_notify();
-        self.renderer.present(output);
+        let submission = image.present(&self.renderer.queue, submitted);
         if let (Some(driver), Some(frame)) = (&mut self.driver, frame) {
-            let submission =
-                FrameSubmission::new(submitted, None).with_buffer_wait(requested, acquired);
             let _ = driver.submit_frame(frame, submission);
+        }
+        if suboptimal {
+            self.reconfigure();
         }
         if trace {
             println!(
@@ -220,8 +202,8 @@ impl View {
                 self.count,
                 period.ticks(),
                 start.ticks(),
-                requested.ticks(),
-                acquired.ticks(),
+                wait.requested.ticks(),
+                wait.acquired.ticks(),
                 submitted.ticks()
             );
         }
@@ -275,9 +257,8 @@ impl ApplicationHandler for App {
                 view.request(FrameDemand::INPUT);
             }
             WindowEvent::Occluded(hidden) => {
-                view.hidden = hidden;
+                view.timing.set_occluded(hidden);
                 if !hidden {
-                    view.retry = None;
                     view.request(FrameDemand::INPUT);
                 }
             }
@@ -333,17 +314,11 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let mut next = None;
+        let mut sleep = ControlFlow::Wait;
         for view in &self.views {
-            if let Some(at) = view.wake() {
-                if at <= Instant::now() {
-                    view.window.request_redraw();
-                } else {
-                    next = Some(next.map_or(at, |t: Instant| t.min(at)));
-                }
-            }
+            view.schedule(&mut sleep);
         }
-        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        event_loop.set_control_flow(sleep);
     }
 }
 
