@@ -136,6 +136,11 @@ and an idle gap of two intervals starts a fresh schedule. Discrete input
 can interrupt a wait. A callback host counts refreshes spent building toward
 the slower cadence.
 
+After an expensive first render, a fixed-rate animation can recover full
+speed even close to the switching threshold. The normal hold still applies.
+Eight builds in a row and the smoothed estimate must fit a single refresh
+with a quarter of it to spare to bypass the extra speedup margin.
+
 Use a consistent nominal interval per display. Report a changed interval or
 output on the next opportunity to replan a pending timer. If your own limiter
 already regulates redraws, set `config.pace_redraws = false`. Predictive
