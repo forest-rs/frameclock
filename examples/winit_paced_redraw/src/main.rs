@@ -5,7 +5,7 @@
 //!
 //! This example does not render anything. It shows where `frameclock` planning
 //! fits in a winit application: send redraw demand to [`FrameDriver`], convert
-//! redraw opportunities into [`FrameOpportunity`] values, wake at the plan's
+//! redraw opportunities into [`frameclock::FrameOpportunity`] values, wake at the plan's
 //! frame-start time, submit work, and feed pacing feedback back into the
 //! scheduler.
 //!
@@ -16,12 +16,12 @@
 //! The driver retains the frame wake. At the end of each event-loop turn,
 //! the host can merge it with any application timers before sleeping.
 
-use std::time::Duration as StdDuration;
+use frameclock_winit::WindowTiming;
 
 use frameclock::time::Timebase;
 use frameclock::{
-    Duration, FrameBeginResult, FrameDemand, FrameDriver, FrameOpportunity, FrameSubmission,
-    FrameWait, HostTime, OutputId, SchedulerConfig,
+    Duration, FrameBeginResult, FrameDemand, FrameDriver, FrameSubmission, HostTime,
+    SchedulerConfig,
 };
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -29,7 +29,6 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-const REFRESH_INTERVAL: Duration = Duration(16_666_667);
 const DEMO_ANIMATION_DURATION: Duration = Duration(5_000_000_000);
 const SYNTHETIC_BUILD_COST: Duration = Duration(500_000);
 
@@ -43,6 +42,7 @@ struct WindowState {
     model: DemoModel,
     renderer: SyntheticRenderer,
     driver: FrameDriver,
+    timing: WindowTiming,
 }
 
 struct DemoModel {
@@ -107,16 +107,9 @@ impl WindowState {
             window,
             model: DemoModel::new(),
             renderer: SyntheticRenderer,
+            timing: WindowTiming::default(),
             driver: FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS)),
         }
-    }
-
-    fn begin_frame(&mut self, now: HostTime) -> FrameBeginResult {
-        // Plain winit does not expose a future present timestamp here, so this
-        // example uses a pacing-only opportunity with a conservative "submit
-        // by around the next refresh" boundary.
-        let opportunity = FrameOpportunity::pacing_only(now, REFRESH_INTERVAL, OutputId(0));
-        self.driver.begin_frame(opportunity).result
     }
 
     /// Draws the frame for a new window size now, outside pacing.
@@ -142,7 +135,10 @@ impl WindowState {
 
     fn redraw(&mut self, started_at: Instant) {
         let now = host_time(started_at);
-        let frame = match self.begin_frame(now) {
+        let Some(opportunity) = self.timing.opportunity(&self.window, now) else {
+            return;
+        };
+        let frame = match self.driver.begin_frame(opportunity).result {
             FrameBeginResult::Ready(frame) => frame,
             FrameBeginResult::Expired(summary) => {
                 // Retry the dropped work on a fresh opportunity.
@@ -242,20 +238,16 @@ impl SyntheticRenderer {
 impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(state) = &self.window else { return };
-        // Read the current decision once, after input, redraws and resize.
-        // A due timer only requests a redraw. It creates no new demand.
-        if let Some(wake) = state.driver.next_frame_wake() {
-            if let FrameWait::Until(start) = wake {
-                let deadline = self.started_at + StdDuration::from_nanos(start.ticks());
-                if deadline > Instant::now() {
-                    // A host with UI timers would use the earliest deadline.
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                    return;
-                }
-            }
-            state.window.request_redraw();
-        }
-        event_loop.set_control_flow(ControlFlow::Wait);
+        let mut sleep = ControlFlow::Wait;
+        state
+            .timing
+            .redraw(
+                &state.window,
+                host_time(self.started_at),
+                state.driver.next_frame_wake(),
+            )
+            .apply(&state.window, &mut sleep);
+        event_loop.set_control_flow(sleep);
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -293,7 +285,15 @@ impl ApplicationHandler for App {
                 self.window = None;
                 event_loop.exit();
             }
-            WindowEvent::Resized(_) => {
+            WindowEvent::Occluded(hidden) => {
+                if let Some(window) = &mut self.window {
+                    window.timing.set_occluded(hidden);
+                    if !hidden {
+                        window.driver.request(FrameDemand::ANIMATION);
+                    }
+                }
+            }
+            WindowEvent::Resized(size) if size.width != 0 && size.height != 0 => {
                 if let Some(window) = &mut self.window {
                     // The platform shows the new size with a frame drawn at
                     // it, and on macOS a live resize waits for that frame here:
