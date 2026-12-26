@@ -528,6 +528,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "frameclock_wgpu"
+version = "0.0.1"
+dependencies = [
+ "frameclock",
+ "wgpu",
+]
+
+[[package]]
 name = "frameclock_windows"
 version = "0.0.1"
 dependencies = [
@@ -2224,6 +2232,8 @@ name = "wgpu_paced_redraw"
 version = "0.0.1"
 dependencies = [
  "frameclock",
+ "frameclock_wgpu",
+ "frameclock_winit",
  "pollster",
  "wgpu",
  "winit",

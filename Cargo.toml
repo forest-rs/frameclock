@@ -12,6 +12,7 @@ members = [
   "frameclock_vulkan",
   "frameclock_android",
   "frameclock_winit",
+  "frameclock_wgpu",
   "examples/platform_timing_probe",
   "examples/frameclock_simulated",
   "examples/wgpu_paced_redraw",
