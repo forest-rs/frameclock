@@ -1296,7 +1296,10 @@ impl FrameDriver {
                 let start = slot - current.period.div_u64(2);
                 plan.frame_start = start.max(now);
             }
-        } else if plan.frame_index == 0 && current.class != FrameDemandClass::Background {
+        } else if next.is_none()
+            && !self.scheduler.has_build_history()
+            && current.class != FrameDemandClass::Background
+        {
             // No build history yet. Give layout and pipeline setup the
             // whole first interval without changing the deadline.
             plan.frame_start = now;
@@ -1434,6 +1437,23 @@ mod tests {
             panic!("expected ready frame");
         };
         frame
+    }
+
+    #[test]
+    fn skipped_acquisition_keeps_the_full_first_render_budget() {
+        let mut driver = FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS));
+        let period = Duration(8_333_333);
+        for i in 0..=1 {
+            let now = HostTime(i * 100_000_000);
+            driver.request(FrameDemand::ANIMATION);
+            let op = FrameOpportunity::pacing_only(now, period, OutputId(0));
+            let FrameBeginResult::Ready(frame) = driver.begin_frame(op).result else {
+                panic!("skipping a drawable cannot train the work estimate");
+            };
+            assert_eq!(frame.plan().frame_index, i);
+            assert_eq!(frame.plan().commit_deadline, now + period);
+            let _ = driver.discard_frame(frame);
+        }
     }
 
     #[test]
