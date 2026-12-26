@@ -28,6 +28,7 @@ env:
     --exclude frameclock_simulated
     --exclude frameclock_wayland
     --exclude frameclock_windows
+    --exclude wgpu_paced_redraw
     --exclude winit_paced_redraw
   # List of packages that don't support wasip1.
   RUST_NO_WASIP1_PKGS: >-
@@ -36,9 +37,11 @@ env:
     --exclude frameclock_apple
     --exclude frameclock_wayland
     --exclude frameclock_windows
+    --exclude wgpu_paced_redraw
     --exclude winit_paced_redraw
   # List of packages that don't support wasm32.
   RUST_NO_WASM_PKGS: >-
+    --exclude wgpu_paced_redraw
     --exclude frameclock_x11
     --exclude frameclock_apple
     --exclude frameclock_wayland

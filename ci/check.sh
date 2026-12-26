@@ -16,7 +16,7 @@ esac
 
 check_workspace() {
     local packages=("${portable[@]}" "${native[@]}" -p frameclock_android -p frameclock_vulkan
-        -p platform_timing_probe -p frameclock_simulated -p winit_paced_redraw)
+        -p platform_timing_probe -p frameclock_simulated -p winit_paced_redraw -p wgpu_paced_redraw)
     cargo fmt --all --check
     # Cargo's unpacked archives in target/package contain normalized TOML.
     taplo fmt --check --diff Cargo.toml .*.toml .cargo/*.toml */Cargo.toml examples/*/Cargo.toml
