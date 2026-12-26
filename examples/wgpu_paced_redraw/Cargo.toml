@@ -1,0 +1,24 @@
+[package]
+name = "wgpu_paced_redraw"
+description = "Compare wgpu 30 FIFO redraws with and without frameclock"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+frameclock = { workspace = true, features = ["std"] }
+pollster = "0.4"
+wgpu = { version = "30.0.2", default-features = false, features = [
+  "std",
+  "dx12",
+  "metal",
+  "vulkan",
+  "wgsl",
+] }
+winit = "0.30"

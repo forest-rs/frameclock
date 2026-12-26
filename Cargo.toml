@@ -13,6 +13,7 @@ members = [
   "frameclock_android",
   "examples/platform_timing_probe",
   "examples/frameclock_simulated",
+  "examples/wgpu_paced_redraw",
   "examples/winit_paced_redraw",
 ]
 

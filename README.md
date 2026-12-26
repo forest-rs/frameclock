@@ -32,6 +32,9 @@ when the frame was shown.
   workload. These simulations have no presentation feedback.
 - `cargo run -p winit_paced_redraw` demonstrates demand, timers and resize
   handling with synthetic rendering.
+- [Render with wgpu 30](examples/wgpu_paced_redraw/) using
+  `cargo run --release -p wgpu_paced_redraw`. Add `-- --baseline` to compare
+  the same FIFO scene with continuous redraw requests.
 - `cargo run -p platform_timing_probe` checks a synthetic Android timeline
   and Vulkan report. [Android](frameclock_android/) and
   [Vulkan](frameclock_vulkan/) are experimental and unpublished.
