@@ -42,6 +42,8 @@ check_bevy() {
 
 check_bevy_render() {
     local manifest=bevy_frameclock/Cargo.toml
+    cargo fmt --manifest-path "$manifest" --all --check
+    cargo clippy --manifest-path bevy_frameclock/demo/Cargo.toml --locked --all-targets -- -D warnings
     cargo clippy --manifest-path "$manifest" --locked --all-features --all-targets -- -D warnings
     cargo test --manifest-path "$manifest" --locked --all-features
     RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "$manifest" --locked --all-features --no-deps

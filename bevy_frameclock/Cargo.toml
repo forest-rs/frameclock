@@ -11,6 +11,8 @@ publish = false
 
 # The renderer requires 1.97.1. Keep both Bevy compiler floors local.
 [workspace]
+members = ["demo"]
+default-members = ["."]
 
 [features]
 default = ["winit"]

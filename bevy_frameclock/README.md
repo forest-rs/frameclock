@@ -1,8 +1,20 @@
 # Frameclock for Bevy 0.20
 
+Try [Orbital](demo/), an interactive comparison with Bevy Framepace and
+stock Bevy. It includes a timing graph and optional Footfall captures.
+
+For a Bevy 0.20 project, use this draft from Git until the adapter ships.
+
+```toml
+[dependencies]
+bevy_frameclock = { git = "https://github.com/forest-rs/frameclock", branch = "bevy-frameclock" }
+```
+
 Add the plugin after Bevy's `DefaultPlugins` to pace native updates.
 
 ```rust
+use bevy_frameclock::FrameclockPlugin;
+
 app.add_plugins(FrameclockPlugin);
 ```
 
@@ -40,7 +52,8 @@ Turning the plugin off removes automatic clocks and keeps explicit ones.
 
 ## Selective updates
 
-For manual scheduling attach a clock to a window or an animation root. See the [compiled example](src/lib.rs) for a full setup.
+For manual scheduling attach a clock to a window or an animation root.
+See the [compiled example](src/lib.rs) for a full setup.
 
 ```rust
 app.add_plugins(FrameclockPlugin)
