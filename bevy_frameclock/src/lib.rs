@@ -3,6 +3,10 @@
 
 //! Pace application work in Bevy 0.20 without replacing the runner.
 //!
+//! With the default `winit` feature, add [`FrameclockPlugin`] after Bevy's
+//! `DefaultPlugins` to pace the native event loop. Disable default features
+//! for an ECS-only application with its own runner.
+//!
 //! Attach [`FramePacing`] to a window entity or another independent animation
 //! root. Queue demand before [`FrameclockSystems::Begin`] in `PreUpdate`.
 //! In `Update`, sample the plan and request another frame while animating.
@@ -33,9 +37,8 @@
 //! ```
 //!
 //! This plugin measures the main-world CPU update through `Last`. It cannot
-//! observe render extraction, GPU work or presentation. Bevy's runner,
-//! render schedule, fixed-step simulation and input systems retain their
-//! normal cadence. A custom runner can consult [`NextFrameWake`].
+//! observe render extraction, GPU work or presentation. A custom runner
+//! can consult [`NextFrameWake`].
 
 use std::time::{Duration, Instant};
 
@@ -49,12 +52,21 @@ use frameclock::{
     FrameTimingSummary, FrameWait, HostTime, OutputId, SchedulerConfig,
 };
 
-/// Installs per-entity pacing and an optional application wake hint.
+#[cfg(feature = "winit")]
+mod runner;
+#[cfg(feature = "winit")]
+pub use runner::FrameclockMode;
+
+const DEFAULT_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+/// Installs per-entity pacing and configures the native Bevy runner when present.
 #[derive(Debug, Default)]
 pub struct FrameclockPlugin;
 
 impl Plugin for FrameclockPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(feature = "winit")]
+        runner::install(app);
         app.init_resource::<Epoch>()
             .init_resource::<NextFrameWake>()
             .add_systems(PreUpdate, begin.in_set(FrameclockSystems::Begin))
@@ -89,7 +101,7 @@ pub struct FramePacing {
 
 impl Default for FramePacing {
     fn default() -> Self {
-        Self::new(Duration::from_nanos(16_666_667))
+        Self::new(DEFAULT_INTERVAL)
     }
 }
 

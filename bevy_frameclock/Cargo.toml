@@ -12,9 +12,14 @@ publish = false
 # Bevy 0.20 needs Rust 1.95. Keep its lockfile and compiler floor local.
 [workspace]
 
+[features]
+default = ["winit"]
+winit = ["dep:bevy_winit"]
+
 [dependencies]
 bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_winit = { version = "0.20.1", optional = true }
 frameclock = { path = "../frameclock" }
 
 [lints.rust]

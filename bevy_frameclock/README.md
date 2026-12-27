@@ -1,8 +1,22 @@
 # Frameclock for Bevy 0.20
 
-This native prototype paces selected application systems. It uses only
-`bevy_app`, `bevy_ecs` and `frameclock`. It has its own Rust 1.95 workspace
-so that the core crates can continue to build with Rust 1.88.
+Add the plugin after Bevy's `DefaultPlugins` to pace native updates.
+
+```rust
+app.add_plugins(FrameclockPlugin);
+```
+
+The default `winit` feature uses Bevy's reactive runner. Both focused and
+unfocused windows respond to window input and user events. The interval is a
+target. Input and OS redraws may wake Bevy earlier. Vsync stays under app
+control. Change the `FrameclockMode` resource at runtime to select
+`Auto`, `Fixed(Duration::from_secs_f64(1.0 / 30.0))` or `Off`.
+
+**Migration from the original draft** — Use `default-features = false` for
+the original ECS-only dependency set and custom runner. Use `FrameclockMode::Off`
+to keep existing `WinitSettings`. The adapter has its own Rust 1.95 workspace.
+
+## Selective updates
 
 Add the plugin and attach a `FramePacing` component to each window you
 want to pace. See the [compiled example](src/lib.rs) for a full setup.
