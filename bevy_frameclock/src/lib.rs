@@ -97,6 +97,8 @@ pub struct FramePacing {
     interval: frameclock::Duration,
     active: Option<ActiveFrame>,
     summary: Option<FrameTimingSummary>,
+    #[cfg(feature = "winit")]
+    repeat_at: Option<Instant>,
 }
 
 impl Default for FramePacing {
@@ -118,6 +120,8 @@ impl FramePacing {
             interval: refresh(interval),
             active: None,
             summary: None,
+            #[cfg(feature = "winit")]
+            repeat_at: None,
         }
     }
 
@@ -133,6 +137,10 @@ impl FramePacing {
     /// Request visual work. Requests made during a ready frame apply to a
     /// subsequent update. Stop requesting work to return to idle.
     pub fn request(&mut self, demand: FrameDemand) {
+        #[cfg(feature = "winit")]
+        if demand.preempts(FrameDemand::ANIMATION) {
+            self.repeat_at = None;
+        }
         self.driver.request(demand);
     }
 
@@ -158,6 +166,18 @@ impl FramePacing {
             }
             FrameBeginResult::Wait(_) | FrameBeginResult::Idle => {}
         }
+    }
+
+    #[cfg(feature = "winit")]
+    fn repeat_interval(&self) -> Option<Duration> {
+        // Reuse winit's periodic tick while an animation keeps requesting
+        // itself. An immediate planning-only update would render again.
+        let last = self.summary.as_ref()?;
+        (self.driver.pending_demand() == FrameDemand::ANIMATION
+            && last.submitted_at.is_some()
+            && last.demand == FrameDemand::ANIMATION
+            && last.refresh_interval == Some(self.interval))
+        .then(|| Duration::from_nanos(last.frame_interval.ticks()))
     }
 
     fn finish(&mut self, now: HostTime) {
@@ -212,7 +232,12 @@ fn any_ready(clocks: Query<&FramePacing>) -> bool {
     clocks.iter().any(|clock| clock.active.is_some())
 }
 
-fn finish(epoch: Res<Epoch>, mut clocks: Query<&mut FramePacing>, mut wake: ResMut<NextFrameWake>) {
+fn finish(
+    epoch: Res<Epoch>,
+    #[cfg(feature = "winit")] timer: Res<runner::WakeTimer>,
+    mut clocks: Query<&mut FramePacing>,
+    mut wake: ResMut<NextFrameWake>,
+) {
     let now = Instant::now();
     let ticks = epoch.ticks(now);
     wake.0 = clocks
@@ -220,8 +245,27 @@ fn finish(epoch: Res<Epoch>, mut clocks: Query<&mut FramePacing>, mut wake: ResM
         .filter_map(|mut clock| {
             if clock.active.is_some() {
                 clock.finish(ticks);
+                #[cfg(feature = "winit")]
+                {
+                    clock.repeat_at = clock
+                        .repeat_interval()
+                        .and_then(|period| timer.start.checked_add(period));
+                }
             }
-            match clock.driver.next_frame_wake()? {
+            let wait = clock.driver.next_frame_wake()?;
+            // When an early event produces a queued plan for the same
+            // animation, keep the periodic timer already armed for this clock.
+            #[cfg(feature = "winit")]
+            if let Some(at) = clock.repeat_at
+                && at > timer.start
+                && (clock.driver.pending_frame().is_some_and(|f| {
+                    f.plan.demand == FrameDemand::ANIMATION
+                        && f.tick.refresh_interval == Some(clock.interval)
+                }) || (wait == FrameWait::NextTick && clock.repeat_interval().is_some()))
+            {
+                return Some(at);
+            }
+            match wait {
                 FrameWait::NextTick => Some(now),
                 FrameWait::Until(start) => epoch.0.checked_add(Duration::from_nanos(start.ticks())),
             }
@@ -292,6 +336,19 @@ mod tests {
         app.world_mut().despawn(entity);
         app.update();
         assert!(app.world().resource::<NextFrameWake>().0.is_none());
+    }
+
+    #[cfg(feature = "winit")]
+    #[test]
+    fn recurring_animation_sleeps_to_the_next_slot_unless_interrupted() {
+        let mut clock = FramePacing::new(Duration::from_millis(10));
+        clock.request(FrameDemand::ANIMATION);
+        clock.begin(HostTime(0), OutputId(1));
+        clock.request(FrameDemand::ANIMATION);
+        clock.finish(HostTime(100));
+        assert_eq!(clock.repeat_interval(), Some(Duration::from_millis(10)));
+        clock.request(FrameDemand::INPUT);
+        assert_eq!(clock.repeat_interval(), None);
     }
 
     #[test]

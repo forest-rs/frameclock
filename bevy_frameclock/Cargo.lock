@@ -518,6 +518,7 @@ version = "0.0.1"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
+ "bevy_window",
  "bevy_winit",
  "frameclock",
 ]

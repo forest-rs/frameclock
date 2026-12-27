@@ -14,11 +14,12 @@ publish = false
 
 [features]
 default = ["winit"]
-winit = ["dep:bevy_winit"]
+winit = ["dep:bevy_window", "dep:bevy_winit"]
 
 [dependencies]
 bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_window = { version = "0.20.1", optional = true }
 bevy_winit = { version = "0.20.1", optional = true }
 frameclock = { path = "../frameclock" }
 

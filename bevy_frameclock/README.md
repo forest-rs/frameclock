@@ -10,7 +10,14 @@ The default `winit` feature uses Bevy's reactive runner. Both focused and
 unfocused windows respond to window input and user events. The interval is a
 target. Input and OS redraws may wake Bevy earlier. Vsync stays under app
 control. Change the `FrameclockMode` resource at runtime to select
-`Auto`, `Fixed(Duration::from_secs_f64(1.0 / 30.0))` or `Off`.
+`Auto`, `Fixed(Duration::from_secs_f64(1.0 / 30.0))`, `OnDemand` or `Off`.
+
+Choose `OnDemand` for an editor or viewer that can stop updating when idle.
+The runner consumes `NextFrameWake` and waits indefinitely when it is empty.
+Keyboard, pointer, touch, text and resize events request work on the affected
+clock. A user event can also wake the app via Bevy's `EventLoopProxyWrapper`.
+Use `Auto` for ongoing gameplay. An idle app suspends simulation and timers
+too, including any system you might otherwise use to resume animation.
 
 **Migration from the original draft** — Use `default-features = false` for
 the original ECS-only dependency set and custom runner. Use `FrameclockMode::Off`
