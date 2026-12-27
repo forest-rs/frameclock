@@ -37,9 +37,9 @@
 //! app.update();
 //! ```
 //!
-//! This plugin measures the main-world CPU update through `Last`. It cannot
-//! observe render extraction, GPU work or presentation. A custom runner
-//! can consult [`NextFrameWake`].
+//! Each clock measures main-world CPU work through `Last`. The optional
+//! `render` feature adds render-world timing and queue completion feedback.
+//! Custom runners can consult [`NextFrameWake`].
 
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,10 @@ use frameclock::{
     FrameTimingSummary, FrameWait, HostTime, OutputId, SchedulerConfig,
 };
 
+#[cfg(feature = "render")]
+mod render;
+#[cfg(feature = "render")]
+pub use render::{PresentRequest, RenderTiming};
 #[cfg(feature = "winit")]
 mod runner;
 #[cfg(feature = "winit")]
@@ -67,6 +71,11 @@ const DEFAULT_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 pub struct FrameclockPlugin;
 
 impl Plugin for FrameclockPlugin {
+    #[cfg(feature = "render")]
+    fn finish(&self, app: &mut App) {
+        render::install(app);
+    }
+
     fn build(&self, app: &mut App) {
         #[cfg(feature = "winit")]
         runner::install(app);
@@ -171,6 +180,17 @@ impl FramePacing {
 
     fn begin(&mut self, now: HostTime, output: OutputId) {
         let opportunity = FrameOpportunity::pacing_only(now, self.interval, output);
+        #[cfg(feature = "winit")]
+        let opportunity = if self.window.as_ref().is_some_and(|w| w.periodic) {
+            // Bevy already woke us for this interval. A timer plan would
+            // defer a slightly early callback by a whole extra update.
+            FrameOpportunity {
+                hints: opportunity.hints.starting_at_tick(),
+                ..opportunity
+            }
+        } else {
+            opportunity
+        };
         match self.driver.begin_frame(opportunity).result {
             FrameBeginResult::Ready(frame) => self.active = Some(frame),
             FrameBeginResult::Expired(summary) => {

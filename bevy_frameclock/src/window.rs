@@ -11,6 +11,7 @@ pub(super) struct Managed {
     monitor: Option<Entity>,
     visible: bool,
     pub(super) occluded: bool,
+    pub(super) periodic: bool,
 }
 
 impl FramePacing {
@@ -52,6 +53,10 @@ impl FramePacing {
         let interval = mode.fixed().unwrap_or_else(|| period(rate));
         let changed =
             !state.visible || state.monitor != monitor || self.interval != refresh(interval);
+        if changed && let Some(queued) = self.driver.pending_frame() {
+            self.driver.clear_pending_frame();
+            self.driver.request(queued.plan.demand);
+        }
         state.visible = visible;
         state.monitor = monitor;
         self.interval = refresh(interval);
@@ -139,6 +144,24 @@ mod tests {
             refresh_rate_millihertz: Some(rate),
             scale_factor: 1.0,
             video_modes: vec![],
+        }
+    }
+
+    #[test]
+    fn a_slightly_early_periodic_tick_does_not_skip_a_whole_refresh() {
+        let mut clock = FramePacing {
+            window: Some(Managed {
+                periodic: true,
+                visible: true,
+                ..Default::default()
+            }),
+            ..FramePacing::new(Duration::from_millis(10))
+        };
+        for t in [0, 9_900_000, 20_020_000, 29_980_000] {
+            clock.request(FrameDemand::ANIMATION);
+            clock.begin(HostTime(t), OutputId(1));
+            assert!(clock.plan().is_some());
+            clock.finish(HostTime(t + 100));
         }
     }
 

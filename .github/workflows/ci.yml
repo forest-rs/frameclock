@@ -123,6 +123,11 @@ jobs:
           toolchain: "1.95"
           components: clippy, rustfmt
       - run: ./ci/check.sh bevy
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+          components: clippy, rustfmt
+      - run: ./ci/check.sh bevy-render
 
   fmt:
     name: formatting

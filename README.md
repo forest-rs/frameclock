@@ -17,8 +17,10 @@ Two unpublished adapters work independently. [winit 0.30](frameclock_winit/)
 turns a driver's wake into a redraw or timer and tracks the current monitor
 per window. [wgpu 30](frameclock_wgpu/) measures acquisition waits and
 reports why a surface failed to provide a texture.
-The [Bevy 0.20 prototype](bevy_frameclock/) paces application systems in
-a separate Rust 1.95 workspace. It leaves the engine runner in charge.
+The [Bevy 0.20 prototype](bevy_frameclock/) paces native updates through
+Bevy's runner, follows per-window refresh rates and optionally observes
+render submission. Its separate workspace uses Rust 1.95 for pacing and
+1.97.1 for render timing.
 
 The core clocks work without `std`. Platform adapters provide timing facts;
 applications own their event loops, rendering, and presentation surfaces.

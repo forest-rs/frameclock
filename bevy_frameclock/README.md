@@ -64,8 +64,33 @@ commands.entity(window).insert(pacing);
   absolute instant in `NextFrameWake` with its own input and timer sources.
   An immediate wake can be needed to plan a newly requested frame.
 
-The default runner still drives updates and rendering. A sleeping custom
-runner needs its own way to wake for new input. This prototype does not
-control the swapchain or observe extraction, GPU completion or display time.
+## Observing rendering
 
-Run `./ci/check.sh bevy` from the parent repository with Rust 1.95 or newer.
+Enable the optional `render` feature with Rust 1.97.1 or newer. The same
+plugin instruments Bevy's render sub-app if present. Read the last completed
+sample in an ordinary main-world system.
+
+```rust
+fn inspect(timing: Option<Res<RenderTiming>>) {
+    let Some(frame) = timing else { return };
+    let extraction = frame.extraction.end - frame.extraction.start;
+    let submit = frame.submission.end - frame.submission.start;
+    println!("{} {extraction:?} {submit:?} {:?}", frame.sequence, frame.presents);
+}
+```
+
+Extraction transfers the previous result, which can lag by multiple updates.
+Use the sequence to avoid double-counting. Each present request identifies
+the main-world window and the plan used for that extraction, if any. The
+render graph submission interval includes any work Bevy performs in its
+submit set. Readbacks and present calls follow it. A consumed surface
+texture indicates a present request. Actual scanout remains unknown.
+
+Clone a sample and check `queue_completed_at()` again on a later update for
+wgpu's asynchronous completion notification. This bounds queue completion
+from above and includes any delay until the device was polled. The plugin
+never waits for the GPU. The CPU summary in `last_summary()` still ends in
+`Last` and measures only application work.
+
+Run `./ci/check.sh bevy` with Rust 1.95 and `./ci/check.sh bevy-render`
+with Rust 1.97.1 or newer from the parent repository.

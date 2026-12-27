@@ -34,9 +34,17 @@ check_workspace() {
 check_bevy() {
     local manifest=bevy_frameclock/Cargo.toml
     cargo fmt --manifest-path "$manifest" --check
+    cargo test --manifest-path "$manifest" --locked --no-default-features
     cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
     cargo test --manifest-path "$manifest" --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "$manifest" --locked --no-deps
+}
+
+check_bevy_render() {
+    local manifest=bevy_frameclock/Cargo.toml
+    cargo clippy --manifest-path "$manifest" --locked --all-features --all-targets -- -D warnings
+    cargo test --manifest-path "$manifest" --locked --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "$manifest" --locked --all-features --no-deps
 }
 
 check_cross() {
@@ -75,9 +83,10 @@ for check in "$@"; do
     case "$check" in
         host) check_workspace ;;
         bevy) check_bevy ;;
+        bevy-render) check_bevy_render ;;
         cross) check_cross ;;
         package) check_packages ;;
         live) capture_pacing ;;
-        *) echo "Usage: $0 [host] [bevy] [cross] [package] [live]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [host] [bevy] [bevy-render] [cross] [package] [live]" >&2; exit 2 ;;
     esac
 done
