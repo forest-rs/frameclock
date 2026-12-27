@@ -44,6 +44,11 @@ done
 echo "$out"
 ```
 
+At exit each capture prints update, render and present-request counts
+plus the number of unfocused and hidden updates. Compare runs only when
+focus and visibility match and present requests cover a similar share of
+renders. The OS can withhold a surface without reporting occlusion.
+
 Run again in reverse order after warmup. Keep the same display, size,
 focus and power settings. Leave input alone for baseline runs. Separately
 try dragging, pausing, moving between displays, resizing and restoring a

@@ -3,6 +3,7 @@
 
 use bevy::{
     prelude::*,
+    window::WindowOccluded,
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
 use bevy_frameclock::{FramePacing, RenderTiming};
@@ -49,6 +50,11 @@ pub fn install(app: &mut App) -> Result<Capture> {
         update: 0,
         rendered: 0,
         pending: VecDeque::new(),
+        renders: 0,
+        presents: 0,
+        unfocused: 0,
+        occluded: false,
+        hidden: 0,
     })
     .add_systems(First, begin)
     .add_systems(Update, plan)
@@ -71,6 +77,25 @@ struct Recording {
     update: u64,
     rendered: u64,
     pending: VecDeque<RenderTiming>,
+    renders: u64,
+    presents: u64,
+    unfocused: u64,
+    occluded: bool,
+    hidden: u64,
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        // The native runner drops the world on exit. Record outstanding
+        // submissions even when wgpu has not delivered their callbacks.
+        while let Some(frame) = self.pending.pop_front() {
+            self.record(frame);
+        }
+        eprintln!(
+            "Orbital  updates={}  renders={}  present_requests={}  unfocused_updates={}  hidden_updates={}",
+            self.update, self.renders, self.presents, self.unfocused, self.hidden
+        );
+    }
 }
 
 static CLOCK: ClockDesc = ClockDesc::new("Orbital");
@@ -86,8 +111,22 @@ fn begin(mut log: ResMut<Recording>) {
     footfall::frame_begin_numbered(log.update, ContextHandle::ROOT);
 }
 
-fn plan(log: Res<Recording>, window: Single<Option<&FramePacing>, With<Window>>) {
-    if let Some(plan) = window.as_ref().and_then(|clock| clock.plan()) {
+fn plan(
+    mut log: ResMut<Recording>,
+    window: Single<(&Window, Option<&FramePacing>)>,
+    mut visibility: MessageReader<WindowOccluded>,
+) {
+    let (window, clock) = *window;
+    if let Some(event) = visibility.read().last() {
+        log.occluded = event.occluded;
+    }
+    if !window.focused {
+        log.unfocused += 1;
+    }
+    if !window.visible || log.occluded {
+        log.hidden += 1;
+    }
+    if let Some(plan) = clock.and_then(FramePacing::plan) {
         footfall::frame_plan(
             &footfall::FramePlan::new(log.update, NS)
                 .with_interval(plan.frame_interval.ticks())
@@ -105,7 +144,9 @@ fn end(mut log: ResMut<Recording>, render: Option<Res<RenderTiming>>) {
         return;
     }
     log.rendered = frame.sequence;
+    log.renders += 1;
     if !frame.presents.is_empty() {
+        log.presents += 1;
         log.pending.push_back(frame.clone());
     }
     // Allow callbacks to arrive without making Bevy wait for wgpu. A
@@ -117,6 +158,12 @@ fn end(mut log: ResMut<Recording>, render: Option<Res<RenderTiming>>) {
         || log.pending.len() > 4
     {
         let frame = log.pending.pop_front().unwrap();
+        log.record(frame);
+    }
+}
+
+impl Recording {
+    fn record(&self, frame: RenderTiming) {
         let mut args = Args::none()
             .with(
                 "extract_ns",
@@ -136,7 +183,7 @@ fn end(mut log: ResMut<Recording>, render: Option<Res<RenderTiming>>) {
             );
         }
         // The first timestamp after present is an upper bound on submission.
-        let ticks = (frame.render_end - log.start).as_nanos() as u64;
+        let ticks = (frame.render_end - self.start).as_nanos() as u64;
         footfall::frame_point(
             &FramePoint::at(frame.sequence, FramePointKind::Submitted, &CLOCK, NS, ticks)
                 .with_basis(TimingBasis::Estimated)
