@@ -3,6 +3,7 @@
 
 //! Redraw coordination for winit 0.30. Keep one [`WindowTiming`] per window.
 //! Use a single monotonic nanosecond clock per driver.
+//! Feed [`WindowTiming::reduce`] each window event before dispatching it.
 //!
 //! In `about_to_wait`, start with a fresh [`ControlFlow::Wait`] or your next
 //! application timer. Apply every window's [`Redraw`] to the same value.
@@ -12,7 +13,12 @@
 //! ```
 //! use frameclock::{FrameDriver, HostTime};
 //! use frameclock_winit::WindowTiming;
-//! use winit::{event_loop::ControlFlow, window::Window};
+//! use winit::{event::WindowEvent, event_loop::ControlFlow, window::Window};
+//!
+//! fn on_event(event: &WindowEvent, timing: &mut WindowTiming, driver: &mut FrameDriver) {
+//!     driver.request(timing.reduce(event));
+//!     // Resize the surface or draw on RedrawRequested as appropriate.
+//! }
 //!
 //! fn schedule(window: &Window, timing: &WindowTiming, driver: &FrameDriver,
 //!             now: HostTime, sleep: &mut ControlFlow) {
@@ -22,7 +28,8 @@
 
 use core::time::Duration as Delay;
 
-use frameclock::{Duration, FrameOpportunity, FrameWait, HostTime, OutputId};
+use frameclock::{Duration, FrameDemand, FrameOpportunity, FrameWait, HostTime, OutputId};
+use winit::event::WindowEvent;
 use winit::event_loop::ControlFlow;
 use winit::monitor::MonitorHandle;
 use winit::window::Window;
@@ -79,8 +86,7 @@ fn merge_timer(sleep: &mut ControlFlow, timer: ControlFlow) {
 /// Per-window timing for a pacing-only driver using [`Timebase::NANOS`](frameclock::time::Timebase::NANOS).
 ///
 /// The application retains its window, driver, timers and surface. Start
-/// with [`Self::default`]. Forward occlusion changes to [`Self::set_occluded`]
-/// and request work on restoration if a previous acquisition was discarded.
+/// with [`Self::default`] and pass events through [`Self::reduce`].
 #[derive(Debug, Default)]
 pub struct WindowTiming {
     monitor: Option<MonitorHandle>,
@@ -90,6 +96,35 @@ pub struct WindowTiming {
 }
 
 impl WindowTiming {
+    /// Update visibility and translate window changes into frame demand.
+    ///
+    /// Pass the result to [`FrameDriver::request`](frameclock::FrameDriver::request).
+    /// Restoration requests fresh work even if a hidden surface discarded
+    /// the last frame. A nonempty resize or scale change requests continuous
+    /// input. Hosts drawing synchronously on resize can ignore that demand.
+    ///
+    /// The event is still yours to dispatch. In particular a redraw is an
+    /// opportunity to service existing work and never creates more demand.
+    /// The UI decides which input events actually change its content.
+    #[must_use]
+    pub fn reduce(&mut self, event: &WindowEvent) -> FrameDemand {
+        match event {
+            WindowEvent::Occluded(hidden) => {
+                self.set_occluded(*hidden);
+                if *hidden {
+                    FrameDemand::NONE
+                } else {
+                    FrameDemand::ANIMATION
+                }
+            }
+            WindowEvent::Resized(size) if size.width != 0 && size.height != 0 => {
+                FrameDemand::CONTINUOUS_INPUT
+            }
+            WindowEvent::ScaleFactorChanged { .. } => FrameDemand::CONTINUOUS_INPUT,
+            _ => FrameDemand::NONE,
+        }
+    }
+
     /// Forward `WindowEvent::Occluded`. Becoming visible releases any backoff.
     pub fn set_occluded(&mut self, occluded: bool) {
         self.occluded = occluded;
@@ -173,6 +208,39 @@ fn period(millihertz: Option<u32>) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_changes_queue_work_but_redraws_do_not_feed_themselves() {
+        use winit::dpi::PhysicalSize;
+        let mut timing = WindowTiming::default();
+        let resize = |width| WindowEvent::Resized(PhysicalSize::new(width, 200));
+        assert_eq!(timing.reduce(&resize(0)), FrameDemand::NONE);
+        assert_eq!(timing.reduce(&resize(300)), FrameDemand::CONTINUOUS_INPUT);
+        assert_eq!(
+            timing.reduce(&WindowEvent::Focused(true)),
+            FrameDemand::NONE
+        );
+        assert_eq!(
+            timing.reduce(&WindowEvent::RedrawRequested),
+            FrameDemand::NONE
+        );
+    }
+
+    #[test]
+    fn restoration_can_restart_an_idle_driver_after_a_discard() {
+        use frameclock::{FrameDriver, SchedulerConfig, time::Timebase};
+        let mut driver = FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS));
+        let mut timing = WindowTiming::default();
+        timing.retry_at(HostTime(100));
+        driver.request(timing.reduce(&WindowEvent::Occluded(true)));
+        assert_eq!(driver.next_frame_wake(), None);
+        driver.request(timing.reduce(&WindowEvent::Occluded(false)));
+        assert_eq!(driver.pending_demand(), FrameDemand::ANIMATION);
+        assert_eq!(
+            timing.decide(true, HostTime(5), driver.next_frame_wake()),
+            Redraw::Now
+        );
+    }
 
     #[test]
     fn rates_are_rounded_and_missing_data_has_a_safe_fallback() {

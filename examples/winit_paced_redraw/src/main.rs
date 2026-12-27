@@ -272,41 +272,22 @@ impl ApplicationHandler for App {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        let window_matches = self
-            .window
-            .as_ref()
-            .is_some_and(|window| window.window.id() == window_id);
-        if !window_matches {
+        let Some(window) = self.window.as_mut().filter(|w| w.window.id() == window_id) else {
             return;
-        }
-
+        };
+        let demand = window.timing.reduce(&event);
         match event {
             WindowEvent::CloseRequested => {
                 self.window = None;
                 event_loop.exit();
             }
-            WindowEvent::Occluded(hidden) => {
-                if let Some(window) = &mut self.window {
-                    window.timing.set_occluded(hidden);
-                    if !hidden {
-                        window.driver.request(FrameDemand::ANIMATION);
-                    }
-                }
-            }
             WindowEvent::Resized(size) if size.width != 0 && size.height != 0 => {
-                if let Some(window) = &mut self.window {
-                    // The platform shows the new size with a frame drawn at
-                    // it, and on macOS a live resize waits for that frame here:
-                    // draw it now rather than at the next planned frame.
-                    window.draw_synchronous(self.started_at);
-                }
+                // A live resize on macOS waits for this frame. Draw it here
+                // instead of queuing the reducer's asynchronous resize demand.
+                window.draw_synchronous(self.started_at);
             }
-            WindowEvent::RedrawRequested => {
-                if let Some(window) = &mut self.window {
-                    window.redraw(self.started_at);
-                }
-            }
-            _ => {}
+            WindowEvent::RedrawRequested => window.redraw(self.started_at),
+            _ => window.driver.request(demand),
         }
     }
 }
