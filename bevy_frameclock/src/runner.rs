@@ -25,12 +25,29 @@ pub enum FrameclockMode {
     Off,
 }
 
+impl FrameclockMode {
+    pub(super) fn fixed(self) -> Option<Duration> {
+        match self {
+            Self::Fixed(period) => {
+                Some(period.clamp(Duration::from_millis(1), Duration::from_millis(250)))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn install(app: &mut App) {
     app.init_resource::<FrameclockMode>()
         .init_resource::<WakeTimer>()
         .add_systems(First, |mut timer: ResMut<WakeTimer>| {
             timer.start = Instant::now()
         })
+        .add_systems(
+            PreUpdate,
+            window::sync_windows
+                .before(input)
+                .before(FrameclockSystems::Begin),
+        )
         .add_systems(
             PreUpdate,
             input
@@ -60,6 +77,17 @@ fn input(
             WindowEvent::MouseWheel(e) => (e.window, FrameDemand::CONTINUOUS_INPUT),
             WindowEvent::WindowResized(e) => (e.window, FrameDemand::CONTINUOUS_INPUT),
             WindowEvent::WindowScaleFactorChanged(e) => (e.window, FrameDemand::CONTINUOUS_INPUT),
+            WindowEvent::WindowOccluded(e) => {
+                if let Ok(mut clock) = clocks.get_mut(e.window)
+                    && let Some(state) = &mut clock.window
+                {
+                    state.occluded = e.occluded;
+                    if !e.occluded {
+                        clock.request(FrameDemand::ANIMATION);
+                    }
+                }
+                continue;
+            }
             _ => continue,
         };
         if let Ok(mut clock) = clocks.get_mut(window) {
@@ -107,6 +135,7 @@ fn configure(
     mode: Res<FrameclockMode>,
     settings: Option<ResMut<WinitSettings>>,
     wake: Res<NextFrameWake>,
+    clocks: Query<&FramePacing, With<bevy_window::Window>>,
     mut timer: ResMut<WakeTimer>,
     mut saved: Local<Option<WinitSettings>>,
 ) {
@@ -118,10 +147,14 @@ fn configure(
     }
     let interval = match *mode {
         FrameclockMode::OnDemand => timer.wait(wake.0),
-        FrameclockMode::Auto => DEFAULT_INTERVAL,
-        FrameclockMode::Fixed(period) => {
-            period.clamp(Duration::from_millis(1), Duration::from_millis(250))
-        }
+        FrameclockMode::Auto | FrameclockMode::Fixed(_) => mode.fixed().unwrap_or_else(|| {
+            clocks
+                .iter()
+                .filter(|clock| !clock.paused())
+                .map(FramePacing::refresh_interval)
+                .min()
+                .unwrap_or(DEFAULT_INTERVAL)
+        }),
         FrameclockMode::Off => {
             if let Some(previous) = saved.take() {
                 *settings = previous;

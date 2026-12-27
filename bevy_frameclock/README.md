@@ -23,10 +23,24 @@ too, including any system you might otherwise use to resume animation.
 the original ECS-only dependency set and custom runner. Use `FrameclockMode::Off`
 to keep existing `WinitSettings`. The adapter has its own Rust 1.95 workspace.
 
+## Windows and displays
+
+The plugin adds a `FramePacing` component to each window before planning.
+`Auto` drives the runner at the fastest visible window's nominal rate.
+Each automatic window requests animation at its own rate. The plugin
+tracks display changes and falls back to 60 Hz for unknown or invalid rates.
+`Fixed` applies one interval to the runner and automatic windows.
+`OnDemand` requests an initial frame and waits for work thereafter.
+Hidden or occluded automatic clocks retain demand until visible.
+
+Check `is_automatic()` and `refresh_interval()` to inspect a clock.
+Supplying your own component or calling `set_refresh_interval` takes over
+its demand and rate. Remove the component to return to automatic tracking.
+Turning the plugin off removes automatic clocks and keeps explicit ones.
+
 ## Selective updates
 
-Add the plugin and attach a `FramePacing` component to each window you
-want to pace. See the [compiled example](src/lib.rs) for a full setup.
+For manual scheduling attach a clock to a window or an animation root. See the [compiled example](src/lib.rs) for a full setup.
 
 ```rust
 app.add_plugins(FrameclockPlugin)

@@ -7,7 +7,8 @@
 //! `DefaultPlugins` to pace the native event loop. Disable default features
 //! for an ECS-only application with its own runner.
 //!
-//! Attach [`FramePacing`] to a window entity or another independent animation
+//! The plugin adds [`FramePacing`] to windows. For manual scheduling attach
+//! your own clock to a window entity or another independent animation
 //! root. Queue demand before [`FrameclockSystems::Begin`] in `PreUpdate`.
 //! In `Update`, sample the plan and request another frame while animating.
 //!
@@ -55,6 +56,8 @@ use frameclock::{
 #[cfg(feature = "winit")]
 mod runner;
 #[cfg(feature = "winit")]
+mod window;
+#[cfg(feature = "winit")]
 pub use runner::FrameclockMode;
 
 const DEFAULT_INTERVAL: Duration = Duration::from_nanos(16_666_667);
@@ -99,6 +102,8 @@ pub struct FramePacing {
     summary: Option<FrameTimingSummary>,
     #[cfg(feature = "winit")]
     repeat_at: Option<Instant>,
+    #[cfg(feature = "winit")]
+    window: Option<window::Managed>,
 }
 
 impl Default for FramePacing {
@@ -122,16 +127,24 @@ impl FramePacing {
             summary: None,
             #[cfg(feature = "winit")]
             repeat_at: None,
+            #[cfg(feature = "winit")]
+            window: None,
         }
     }
 
-    /// Change refresh rate, for example after moving to another monitor.
+    /// Change refresh rate and take manual ownership of an automatic clock.
+    /// Remove the component to resume automatic tracking on a window.
     ///
     /// # Panics
     ///
     /// The interval must be positive and at most 250 ms.
     pub fn set_refresh_interval(&mut self, interval: Duration) {
         self.interval = refresh(interval);
+        #[cfg(feature = "winit")]
+        {
+            self.window = None;
+            self.repeat_at = None;
+        }
     }
 
     /// Request visual work. Requests made during a ready frame apply to a
@@ -222,6 +235,12 @@ impl Epoch {
 fn begin(epoch: Res<Epoch>, mut clocks: Query<(Entity, &mut FramePacing)>) {
     let now = epoch.ticks(Instant::now());
     for (entity, mut clock) in &mut clocks {
+        #[cfg(feature = "winit")]
+        if clock.paused() {
+            continue;
+        }
+        #[cfg(feature = "winit")]
+        let entity = clock.output(entity);
         if clock.driver.needs_tick() {
             clock.begin(now, OutputId(entity.index().index()));
         }
@@ -251,6 +270,10 @@ fn finish(
                         .repeat_interval()
                         .and_then(|period| timer.start.checked_add(period));
                 }
+            }
+            #[cfg(feature = "winit")]
+            if clock.paused() {
+                return None;
             }
             let wait = clock.driver.next_frame_wake()?;
             // When an early event produces a queued plan for the same
