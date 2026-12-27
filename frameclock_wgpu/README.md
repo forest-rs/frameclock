@@ -1,18 +1,35 @@
 # Frameclock for wgpu 30
 
-This prototype measures acquisition using the caller's clock. The application
-selects wgpu backends, owns surface configuration and submits render commands.
+Use the same monotonic clock as the active frame. Keep the choice of backend,
+surface configuration and rendering commands in your application.
 
-1. Call `acquire(&surface, now)` after Frameclock hands you an active frame.
-2. Draw into `image.output.texture`. Capture the time immediately after
-   queue submission and run any window pre-present hook.
-3. Pass `image.present(&queue, submitted_at)` to `driver.submit_frame`.
-   The returned facts identify the buffer wait and leave actual display
-   time unknown. A suboptimal image can be presented before reconfiguration.
+```rust
+let image = frameclock_wgpu::acquire(&surface, now)?;
+let commands = encode(&image.output.texture);
+let submitted = image.submit(&queue, [commands]);
+let reconfigure = submitted.suboptimal;
+window.pre_present_notify();
+let submission = submitted.present();
+```
 
-On failure call `error.discard(&mut driver, frame)`. This restores demand
-for recoverable errors. Gate the next redraw until visibility returns for
-occlusion, back off on timeout, reconfigure an outdated surface and recreate
-a lost surface. Resolve validation failures before requesting more work.
+Pass the result to `driver.submit_frame(frame, submission)`. It includes
+the acquisition interval and the instant queue submission returned. Display
+time remains unknown. A suboptimal image can be presented before
+reconfiguring the surface.
 
-See the [rendered FIFO comparison](../examples/wgpu_paced_redraw/).
+Route acquisition errors to the active frame's owner. If you own the
+driver, call `error.discard(&mut driver, frame)` to restore recoverable
+demand. Wait for visibility on occlusion, back off on timeout, reconfigure
+an outdated surface and recreate a lost one. Resolve validation failures
+before requesting more work.
+
+## Migrating from manual submission
+
+The image now retains its clock. Infer `Acquired<C>` at the call site or
+use the clock type as its parameter. Replace `queue.submit` and the
+following timestamp read with `image.submit`, then call `submitted.present()`.
+If your renderer already owns submission, keep using
+`image.present(&queue, submitted_at)`. Capture that timestamp before any
+pre-present hook.
+
+See the [compiled example](src/lib.rs) and the [rendered FIFO comparison](../examples/wgpu_paced_redraw/).

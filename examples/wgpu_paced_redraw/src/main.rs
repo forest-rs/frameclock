@@ -179,16 +179,15 @@ impl View {
                 return;
             }
         };
-        let wait = image.wait;
-        let suboptimal = image.suboptimal;
-        self.renderer.draw(
+        let commands = self.renderer.encode(
             &image.output,
             &self.scene,
             Span::from_nanos(sample.ticks()).as_secs_f32(),
         );
-        let submitted = self.now();
+        let submitted = image.submit(&self.renderer.queue, [commands]);
+        let suboptimal = submitted.suboptimal;
         self.window.pre_present_notify();
-        let submission = image.present(&self.renderer.queue, submitted);
+        let submission = submitted.present();
         if let (Some(driver), Some(frame)) = (&mut self.driver, frame) {
             let _ = driver.submit_frame(frame, submission);
         }
@@ -196,6 +195,7 @@ impl View {
             self.reconfigure();
         }
         if trace {
+            let wait = submission.buffer_wait.expect("measured acquisition");
             println!(
                 "{:?},{},{},{},{},{},{}",
                 self.window.id(),
@@ -204,7 +204,7 @@ impl View {
                 start.ticks(),
                 wait.requested.ticks(),
                 wait.acquired.ticks(),
-                submitted.ticks()
+                submission.submitted_at.ticks()
             );
         }
         self.count += 1;
@@ -245,6 +245,10 @@ impl ApplicationHandler for App {
         let Some(view) = self.views.iter_mut().find(|v| v.window.id() == id) else {
             return;
         };
+        let demand = view.timing.reduce(&event);
+        if !demand.is_empty() {
+            view.request(demand);
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.views.retain(|v| v.window.id() != id);
@@ -254,13 +258,6 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 view.renderer.resize(size.width, size.height);
-                view.request(FrameDemand::INPUT);
-            }
-            WindowEvent::Occluded(hidden) => {
-                view.timing.set_occluded(hidden);
-                if !hidden {
-                    view.request(FrameDemand::INPUT);
-                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let point = position.cast::<f32>();

@@ -25,8 +25,9 @@ then pause one or move it to a different monitor.
    to 60 Hz when unavailable. A ready frame supplies the animation sample.
    The baseline samples the host clock at build start.
 3. [frameclock_wgpu](../../frameclock_wgpu/) times acquisition. After
-   [drawing](src/renderer.rs), timestamp the queue submission and present.
-   The adapter attaches the wait to the submission. A timeout backs off one
+   [encoding](src/renderer.rs), the adapter submits commands and timestamps
+   the return from the queue. Run the window hook, then present. The adapter
+   attaches the measured wait to the submission. A timeout backs off one
    refresh, occlusion waits for visibility, an outdated surface gets a new
    configuration and a lost surface gets a new renderer.
 

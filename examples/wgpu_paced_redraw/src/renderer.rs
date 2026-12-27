@@ -90,7 +90,12 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
-    pub(super) fn draw(&self, output: &wgpu::SurfaceTexture, scene: &super::Scene, seconds: f32) {
+    pub(super) fn encode(
+        &self,
+        output: &wgpu::SurfaceTexture,
+        scene: &super::Scene,
+        seconds: f32,
+    ) -> wgpu::CommandBuffer {
         let data = [
             self.config.width as f32,
             self.config.height as f32,
@@ -126,6 +131,6 @@ impl Renderer {
             pass.set_bind_group(0, &self.bindings, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.queue.submit([encoder.finish()]);
+        encoder.finish()
     }
 }
