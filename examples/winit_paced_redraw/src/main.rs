@@ -4,7 +4,7 @@
 //! Minimal winit paced redraw loop using `frameclock`.
 //!
 //! This example does not render anything. It shows where `frameclock` planning
-//! fits in a winit application: send redraw demand to [`FrameDriver`], convert
+//! fits in a winit application: send redraw demand to [`WindowDriver`], convert
 //! redraw opportunities into [`frameclock::FrameOpportunity`] values, wake at the plan's
 //! frame-start time, submit work, and feed pacing feedback back into the
 //! scheduler.
@@ -16,13 +16,9 @@
 //! The driver retains the frame wake. At the end of each event-loop turn,
 //! the host can merge it with any application timers before sleeping.
 
-use frameclock_winit::WindowTiming;
+use frameclock_winit::WindowDriver;
 
-use frameclock::time::Timebase;
-use frameclock::{
-    Duration, FrameBeginResult, FrameDemand, FrameDriver, FrameSubmission, HostTime,
-    SchedulerConfig,
-};
+use frameclock::{Duration, FrameDemand, FrameSubmission, HostTime};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -41,8 +37,7 @@ struct WindowState {
     window: Window,
     model: DemoModel,
     renderer: SyntheticRenderer,
-    driver: FrameDriver,
-    timing: WindowTiming,
+    pacing: WindowDriver,
 }
 
 struct DemoModel {
@@ -107,8 +102,7 @@ impl WindowState {
             window,
             model: DemoModel::new(),
             renderer: SyntheticRenderer,
-            timing: WindowTiming::default(),
-            driver: FrameDriver::new(SchedulerConfig::pacing_only(Timebase::NANOS)),
+            pacing: WindowDriver::default(),
         }
     }
 
@@ -116,36 +110,27 @@ impl WindowState {
     fn draw_synchronous(&mut self, started_at: Instant) {
         let now = host_time(started_at);
         // This consumes any queued frame, including its wake.
-        let frame = self.driver.begin_synchronous_frame(now);
+        let frame = self.pacing.frames.begin_synchronous_frame(now);
         let plan = frame.plan();
         let work_mode = WorkMode::LatencySensitive;
         self.model.update_for_frame(plan.sample_time, work_mode);
         let submission = self.renderer.render(work_mode, now);
         // The driver learns nothing from it, so a resize leaves the pacing of
         // later frames as it was.
-        let summary = self.driver.submit_frame(frame, submission).summary;
+        let summary = self.pacing.frames.submit_frame(frame, submission).summary;
         debug_assert!(
             summary.is_some_and(|summary| summary.synchronous),
             "a pacing-only submission resolves at once, as synchronous"
         );
         if self.model.animation_active {
-            self.driver.request(FrameDemand::ANIMATION);
+            self.pacing.frames.request(FrameDemand::ANIMATION);
         }
     }
 
     fn redraw(&mut self, started_at: Instant) {
         let now = host_time(started_at);
-        let Some(opportunity) = self.timing.opportunity(&self.window, now) else {
+        let Some(frame) = self.pacing.begin_redraw(&self.window, now) else {
             return;
-        };
-        let frame = match self.driver.begin_frame(opportunity).result {
-            FrameBeginResult::Ready(frame) => frame,
-            FrameBeginResult::Expired(summary) => {
-                // Retry the dropped work on a fresh opportunity.
-                self.driver.request(summary.demand);
-                return;
-            }
-            FrameBeginResult::Idle | FrameBeginResult::Wait(_) => return,
         };
         let plan = frame.plan();
 
@@ -167,7 +152,8 @@ impl WindowState {
         // Submitting through the driver feeds scheduler feedback internally and
         // returns the frameclock-owned timing summary a devtools view would use.
         let summary = self
-            .driver
+            .pacing
+            .frames
             .submit_frame(frame, submission)
             .summary
             .expect("pacing-only submission should resolve immediately");
@@ -193,7 +179,7 @@ impl WindowState {
         }
 
         if self.model.animation_active {
-            self.driver.request(FrameDemand::ANIMATION);
+            self.pacing.frames.request(FrameDemand::ANIMATION);
         }
     }
 }
@@ -240,13 +226,8 @@ impl ApplicationHandler for App {
         let Some(state) = &self.window else { return };
         let mut sleep = ControlFlow::Wait;
         state
-            .timing
-            .redraw(
-                &state.window,
-                host_time(self.started_at),
-                state.driver.next_frame_wake(),
-            )
-            .apply(&state.window, &mut sleep);
+            .pacing
+            .schedule(&state.window, host_time(self.started_at), &mut sleep);
         event_loop.set_control_flow(sleep);
     }
 
@@ -262,7 +243,7 @@ impl ApplicationHandler for App {
 
         // Kick the first animation frame. After that, animation demand keeps
         // scheduling frames until the demo animation marks itself inactive.
-        window.driver.request(FrameDemand::ANIMATION);
+        window.pacing.frames.request(FrameDemand::ANIMATION);
         self.window = Some(window);
     }
 
@@ -275,7 +256,7 @@ impl ApplicationHandler for App {
         let Some(window) = self.window.as_mut().filter(|w| w.window.id() == window_id) else {
             return;
         };
-        let demand = window.timing.reduce(&event);
+        window.pacing.window_event(&event);
         match event {
             WindowEvent::CloseRequested => {
                 self.window = None;
@@ -283,11 +264,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Resized(size) if size.width != 0 && size.height != 0 => {
                 // A live resize on macOS waits for this frame. Draw it here
-                // instead of queuing the reducer's asynchronous resize demand.
+                // and consume the resize demand immediately.
                 window.draw_synchronous(self.started_at);
             }
             WindowEvent::RedrawRequested => window.redraw(self.started_at),
-            _ => window.driver.request(demand),
+            _ => (),
         }
     }
 }

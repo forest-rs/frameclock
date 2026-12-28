@@ -1,30 +1,41 @@
 // Copyright 2026 the Frameclock Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Redraw coordination for winit 0.30. Keep one [`WindowTiming`] per window.
-//! Use a single monotonic nanosecond clock per driver.
-//! Feed [`WindowTiming::reduce`] each window event before dispatching it.
-//!
-//! In `about_to_wait`, start with a fresh [`ControlFlow::Wait`] or your next
-//! application timer. Apply every window's [`Redraw`] to the same value.
-//! Set the resulting control flow once. Recomputing it each turn retires
-//! stale timers when input preempts a plan or a window closes.
+//! Redraw coordination for winit 0.30. Keep one [`WindowDriver`] per window.
+//! Your application owns the window, renderer, UI timers and input policy.
+//! Supply monotonic nanoseconds from the same clock throughout.
 //!
 //! ```
-//! use frameclock::{FrameDriver, HostTime};
-//! use frameclock_winit::WindowTiming;
+//! use frameclock::{FrameSubmission, HostTime};
+//! use frameclock_winit::WindowDriver;
 //! use winit::{event::WindowEvent, event_loop::ControlFlow, window::Window};
 //!
-//! fn on_event(event: &WindowEvent, timing: &mut WindowTiming, driver: &mut FrameDriver) {
-//!     driver.request(timing.reduce(event));
-//!     // Resize the surface or draw on RedrawRequested as appropriate.
+//! fn event(state: &mut WindowDriver, window: &Window, event: &WindowEvent,
+//!          now: HostTime, draw: impl FnOnce(HostTime) -> FrameSubmission) {
+//!     state.window_event(event);
+//!     if matches!(event, WindowEvent::RedrawRequested)
+//!         && let Some(frame) = state.begin_redraw(window, now)
+//!     {
+//!         let submission = draw(frame.sample_time());
+//!         let _ = state.frames.submit_frame(frame, submission);
+//!     }
 //! }
 //!
-//! fn schedule(window: &Window, timing: &WindowTiming, driver: &FrameDriver,
-//!             now: HostTime, sleep: &mut ControlFlow) {
-//!     timing.redraw(window, now, driver.next_frame_wake()).apply(window, sleep);
+//! fn about_to_wait(windows: &[(&Window, WindowDriver)], now: HostTime) -> ControlFlow {
+//!     let mut sleep = ControlFlow::Wait; // Or the next application timer.
+//!     for (window, state) in windows {
+//!         state.schedule(window, now, &mut sleep);
+//!     }
+//!     sleep
 //! }
 //! ```
+//!
+//! Request animation through `state.frames.request(FrameDemand::ANIMATION)`.
+//! If a toolkit already owns the driver, keep [`WindowTiming`] alongside it.
+
+mod driver;
+
+pub use driver::WindowDriver;
 
 use core::time::Duration as Delay;
 
