@@ -299,6 +299,22 @@ mod tests {
     }
 
     #[test]
+    fn a_surface_retry_wakes_without_a_window_visibility_event() {
+        let mut timing = WindowTiming::default();
+        let work = Some(FrameWait::NextTick);
+        let retry = HostTime(250_000_000);
+        timing.retry_at(retry);
+        assert_eq!(
+            timing.decide(true, HostTime(0), work),
+            Redraw::After(Delay::from_millis(250))
+        );
+        assert_eq!(timing.decide(true, retry, work), Redraw::Now);
+
+        let _ = timing.reduce(&WindowEvent::Occluded(true));
+        assert_eq!(timing.decide(true, retry, work), Redraw::Idle);
+    }
+
+    #[test]
     fn restoration_releases_the_backoff_but_zero_size_still_blocks() {
         let mut timing = WindowTiming::default();
         let now = HostTime(10);

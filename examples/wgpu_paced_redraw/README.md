@@ -28,8 +28,10 @@ then pause one or move it to a different monitor.
    [encoding](src/renderer.rs), the adapter submits commands and timestamps
    the return from the queue. Run the window hook, then present. The adapter
    attaches the measured wait to the submission. A timeout backs off one
-   refresh, occlusion waits for visibility, an outdated surface gets a new
-   configuration and a lost surface gets a new renderer.
+   refresh. Surface occlusion retries after 250 ms. A hidden window sleeps
+   until winit reports it visible again, which also clears the retry delay.
+   An outdated surface gets a new configuration and a lost surface gets a
+   new renderer.
 
 ## Compare host timing
 
