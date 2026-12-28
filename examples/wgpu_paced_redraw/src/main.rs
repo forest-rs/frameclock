@@ -166,7 +166,10 @@ impl View {
                 match error {
                     AcquireError::Validation => panic!("{error}"),
                     AcquireError::Occluded => {
-                        self.timing.set_occluded(true);
+                        // A surface can be occluded without winit reporting a
+                        // visibility change. Keep a slow retry for that case.
+                        self.timing
+                            .retry_at(self.now() + frameclock::Duration(250_000_000));
                         return;
                     }
                     AcquireError::Lost => {
