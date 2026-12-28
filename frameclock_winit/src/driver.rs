@@ -101,6 +101,40 @@ mod tests {
     }
 
     #[test]
+    fn moving_to_a_slower_display_preserves_work_and_allows_input_to_preempt() {
+        let mut window = WindowDriver::default();
+        let fast =
+            |now| FrameOpportunity::pacing_only(HostTime(now), Duration(8_333_333), OutputId(1));
+        let slow =
+            |now| FrameOpportunity::pacing_only(HostTime(now), Duration(16_666_667), OutputId(2));
+        window.frames.request(FrameDemand::ANIMATION);
+        let first = window.begin(fast(0)).unwrap();
+        let _ = window
+            .frames
+            .submit_frame(first, FrameSubmission::new(HostTime(500_000), None));
+        window.frames.request(FrameDemand::ANIMATION);
+        assert!(window.begin(fast(1_000_000)).is_none());
+        let old_start = window.frames.next_frame_start().unwrap();
+
+        assert!(window.begin(slow(2_000_000)).is_none());
+        let new_start = window.frames.next_frame_start().unwrap();
+        assert!(new_start > old_start);
+        assert!(window.begin(slow(old_start.ticks())).is_none());
+        window.frames.request(FrameDemand::ANIMATION);
+        assert_eq!(window.frames.next_frame_start(), Some(new_start));
+
+        window.frames.request(FrameDemand::INPUT);
+        let frame = window.begin(slow(9_000_000)).unwrap();
+        assert_eq!(frame.plan().output, OutputId(2));
+        assert_eq!(
+            frame.plan().demand,
+            FrameDemand::ANIMATION | FrameDemand::INPUT
+        );
+        assert_eq!(frame.plan().frame_index, 1);
+        let _ = window.frames.discard_frame(frame);
+    }
+
+    #[test]
     fn redraw_callbacks_do_not_act_as_display_ticks() {
         let mut window = WindowDriver::default();
         window.window_event(&WindowEvent::Occluded(false));
