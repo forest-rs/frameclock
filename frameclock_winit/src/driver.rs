@@ -34,7 +34,10 @@ impl Default for WindowDriver {
 
 impl WindowDriver {
     /// Apply visibility, resize and scale changes before dispatching an event.
-    /// Request any work caused by UI input separately through [`Self::frames`].
+    /// Dispatch input to the UI before requesting any work through [`Self::frames`].
+    /// Repeating [`ANIMATION`](frameclock::FrameDemand::ANIMATION) keeps a queued
+    /// animation start. Use [`INPUT`](frameclock::FrameDemand::INPUT) when the
+    /// response needs to preempt it.
     pub fn window_event(&mut self, event: &WindowEvent) {
         self.frames.request(self.timing.reduce(event));
     }

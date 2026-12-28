@@ -15,6 +15,18 @@ owns the event loop, window, renderer and monotonic nanosecond clock.
 A redraw can arrive several times per refresh even on a vsynced surface.
 Keep timer pacing unless a display callback regulates frame starts.
 
+## Choosing demand after input
+
+Dispatch the event to the UI first. If nothing changed, there is no extra work
+to request. If the change can ride an animation already running at the desired
+rate, keep requesting `FrameDemand::ANIMATION`. A second animation request
+keeps the queued start time.
+
+Use `FrameDemand::INPUT` for a prompt response, such as a button press in an
+idle window or a change that cannot wait for a slow animation. It preempts a
+queued animation and can shift the timing of subsequent frames. Promoting
+every raw event can disturb smooth animation even for events the UI ignores.
+
 ## Migrating an existing host
 
 Replace a standalone pacing-only driver and window timing with `WindowDriver`.
